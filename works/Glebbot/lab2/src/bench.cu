@@ -32,11 +32,11 @@
 
 namespace {
 
-constexpr int kWarmup = 2;
-constexpr int kRepeats = 10;
-constexpr unsigned kSeed = 2026;
+constexpr int warmup = 2;
+constexpr int repeats = 10;
+constexpr unsigned seed = 2026;
 // Тайл эксперимента с bank conflicts: строка shared memory = 32 банка.
-constexpr int kBankTile = 32;
+constexpr int bank_tile = 32;
 
 struct Size {
   int m;
@@ -45,10 +45,10 @@ struct Size {
 };
 
 // Квадратные, прямоугольный из задания и прямоугольный с неполными тайлами.
-constexpr Size kSizes[] = {{127, 65, 257},     {512, 512, 512},
-                           {1024, 1024, 1024}, {2048, 2048, 2048},
-                           {4096, 4096, 4096}, {1000, 1500, 2000}};
-constexpr Size kBankSize = {2048, 2048, 2048};
+constexpr Size sizes[] = {{127, 65, 257},     {512, 512, 512},
+                          {1024, 1024, 1024}, {2048, 2048, 2048},
+                          {4096, 4096, 4096}, {1000, 1500, 2000}};
+constexpr Size bank_size = {2048, 2048, 2048};
 
 struct Stats {
   double median;
@@ -68,7 +68,7 @@ Stats Summarize(std::vector<double> times) {
   return {times[times.size() / 2], times.front(), times.back()};
 }
 
-// Время на GPU по cudaEvent: прогрев, затем kRepeats замеров. launch может
+// Время на GPU по cudaEvent: прогрев, затем repeats замеров. launch может
 // запускать ядро или синхронное копирование.
 template <typename Launch>
 Stats TimeGpu(Launch launch) {
@@ -76,12 +76,12 @@ Stats TimeGpu(Launch launch) {
   cudaEvent_t stop;
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
-  for (int i = 0; i < kWarmup; ++i) {
+  for (int i = 0; i < warmup; ++i) {
     launch();
   }
   CUDA_CHECK(cudaDeviceSynchronize());
   std::vector<double> times;
-  for (int i = 0; i < kRepeats; ++i) {
+  for (int i = 0; i < repeats; ++i) {
     CUDA_CHECK(cudaEventRecord(start));
     launch();
     CUDA_CHECK(cudaEventRecord(stop));
@@ -126,9 +126,9 @@ void Free(DeviceMatrices d) {
   CUDA_CHECK(cudaFree(d.c));
 }
 
-// Случайные A и B на устройстве (seed kSeed).
+// Случайные A и B на устройстве (seed = 2026).
 DeviceMatrices Upload(Size s) {
-  std::mt19937 rng(kSeed);
+  std::mt19937 rng(seed);
   const std::vector<float> a = RandomMatrix(Count(s.m, s.k), rng);
   const std::vector<float> b = RandomMatrix(Count(s.k, s.n), rng);
   DeviceMatrices d = Allocate(s);
@@ -175,12 +175,12 @@ void BenchSize(cublasHandle_t handle, Size s) {
   std::printf("| Вариант | Блок | Время ядра, мс [мин–макс] | GFLOP/s |\n");
   std::printf("|---|---|---|---|\n");
   const DeviceMatrices d = Upload(s);
-  for (int tile : kTileSizes) {
+  for (int tile : tile_sizes) {
     const Stats st =
         TimeGpu([&] { LaunchMatMulNaive(d.a, d.b, d.c, s.m, s.k, s.n, tile); });
     PrintRow("naive", BlockName(tile), st, s);
   }
-  for (int tile : kTileSizes) {
+  for (int tile : tile_sizes) {
     const Stats st =
         TimeGpu([&] { LaunchMatMulTiled(d.a, d.b, d.c, s.m, s.k, s.n, tile); });
     PrintRow("tiled", BlockName(tile), st, s);
@@ -194,7 +194,7 @@ void BenchSize(cublasHandle_t handle, Size s) {
 // по cudaEvent из обычной (pageable) памяти хоста.
 void BenchTransfers(Size s) {
   std::vector<double> alloc_times;
-  for (int i = 0; i < kRepeats; ++i) {
+  for (int i = 0; i < repeats; ++i) {
     const auto t0 = std::chrono::steady_clock::now();
     const DeviceMatrices d = Allocate(s);
     const auto t1 = std::chrono::steady_clock::now();
@@ -227,7 +227,7 @@ void PrintTransfers() {
       "\n### Выделение памяти и передачи (не входят во время ядер)\n\n");
   std::printf("| Размер | cudaMalloc A+B+C, мс | H2D A+B, мс | D2H C, мс |\n");
   std::printf("|---|---|---|---|\n");
-  for (Size s : kSizes) {
+  for (Size s : sizes) {
     BenchTransfers(s);
   }
 }
@@ -241,10 +241,10 @@ void PrintResources() {
   std::printf("\n### Ресурсы ядер\n\n");
   std::printf("| Ядро | Блок | Регистров на поток | Shared memory, байт |\n");
   std::printf("|---|---|---|---|\n");
-  for (int tile : kTileSizes) {
+  for (int tile : tile_sizes) {
     PrintResourceRow("naive", tile, MatMulNaiveAttributes());
   }
-  for (int tile : kTileSizes) {
+  for (int tile : tile_sizes) {
     PrintResourceRow("tiled", tile, MatMulTiledAttributes(tile));
   }
 }
@@ -255,7 +255,7 @@ void CrossCheck(cublasHandle_t handle, Size s) {
   const DeviceMatrices d = Upload(s);
   std::vector<float> mine(Count(s.m, s.n));
   std::vector<float> ref(mine.size());
-  LaunchMatMulTiled(d.a, d.b, d.c, s.m, s.k, s.n, kDefaultTile);
+  LaunchMatMulTiled(d.a, d.b, d.c, s.m, s.k, s.n, default_tile);
   CUDA_CHECK(cudaMemcpy(mine.data(), d.c, mine.size() * sizeof(float),
                         cudaMemcpyDeviceToHost));
   CublasMatMul(handle, d, s);
@@ -285,14 +285,14 @@ void CrossCheck(cublasHandle_t handle, Size s) {
 template <bool kTransposedB, int kPad>
 __global__ void BankKernel(const float* a, const float* b, float* c, int m,
                            int k, int n) {
-  __shared__ float tile_a[kBankTile][kBankTile];
-  __shared__ float tile_b[kBankTile][kBankTile + kPad];
+  __shared__ float tile_a[bank_tile][bank_tile];
+  __shared__ float tile_b[bank_tile][bank_tile + kPad];
   const int tx = threadIdx.x;
   const int ty = threadIdx.y;
-  const int row = blockIdx.y * kBankTile + ty;
-  const int col = blockIdx.x * kBankTile + tx;
+  const int row = blockIdx.y * bank_tile + ty;
+  const int col = blockIdx.x * bank_tile + tx;
   float sum = 0.0f;
-  for (int t = 0; t < k; t += kBankTile) {
+  for (int t = 0; t < k; t += bank_tile) {
     tile_a[ty][tx] = (row < m && t + tx < k)
                          ? a[static_cast<std::size_t>(row) * k + t + tx]
                          : 0.0f;
@@ -306,7 +306,7 @@ __global__ void BankKernel(const float* a, const float* b, float* c, int m,
     }
     __syncthreads();
 #pragma unroll
-    for (int i = 0; i < kBankTile; ++i) {
+    for (int i = 0; i < bank_tile; ++i) {
       sum += tile_a[ty][i] * (kTransposedB ? tile_b[tx][i] : tile_b[i][tx]);
     }
     __syncthreads();
@@ -318,15 +318,15 @@ __global__ void BankKernel(const float* a, const float* b, float* c, int m,
 
 template <bool kTransposedB, int kPad>
 void PrintBankRow(const char* layout, const DeviceMatrices& d, Size s) {
-  const dim3 block(kBankTile, kBankTile);
-  const dim3 grid((s.n + kBankTile - 1) / kBankTile,
-                  (s.m + kBankTile - 1) / kBankTile);
+  const dim3 block(bank_tile, bank_tile);
+  const dim3 grid((s.n + bank_tile - 1) / bank_tile,
+                  (s.m + bank_tile - 1) / bank_tile);
   const Stats st = TimeGpu([&] {
     BankKernel<kTransposedB, kPad>
         <<<grid, block>>>(d.a, d.b, d.c, s.m, s.k, s.n);
     CUDA_CHECK(cudaGetLastError());
   });
-  const std::string config = "[32][" + std::to_string(kBankTile + kPad) + "]";
+  const std::string config = "[32][" + std::to_string(bank_tile + kPad) + "]";
   PrintRow(layout, config, st, s);
 }
 
@@ -352,8 +352,8 @@ void PrintDevice() {
   CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
   std::printf("device: %s, compute capability %d.%d, %d SM\n", prop.name,
               prop.major, prop.minor, prop.multiProcessorCount);
-  std::printf("warmup=%d repeats=%d, median [min–max]; seed=%u\n", kWarmup,
-              kRepeats, kSeed);
+  std::printf("warmup=%d repeats=%d, median [min–max]; seed=%u\n", warmup,
+              repeats, seed);
 }
 
 }  // namespace
@@ -367,11 +367,11 @@ int main() {
   CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
   PrintResources();
   CrossCheck(handle, {1000, 1500, 2000});
-  for (Size s : kSizes) {
+  for (Size s : sizes) {
     BenchSize(handle, s);
   }
   PrintTransfers();
-  BenchBankConflicts(kBankSize);
+  BenchBankConflicts(bank_size);
   CUBLAS_CHECK(cublasDestroy(handle));
   return 0;
 }

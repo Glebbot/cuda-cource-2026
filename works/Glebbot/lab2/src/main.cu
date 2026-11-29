@@ -152,12 +152,39 @@ Problem ReadInput(const std::string& path) {
   return p;
 }
 
-float* CopyToDevice(const std::vector<float>& host) {
+float* AllocateDevice(std::size_t count) {
   float* device = nullptr;
+  CUDA_CHECK(cudaMalloc(&device, count * sizeof(float)));
+  return device;
+}
+
+float* CopyToDevice(const std::vector<float>& host) {
+  float* device = AllocateDevice(host.size());
   const std::size_t bytes = host.size() * sizeof(float);
-  CUDA_CHECK(cudaMalloc(&device, bytes));
   CUDA_CHECK(cudaMemcpy(device, host.data(), bytes, cudaMemcpyHostToDevice));
   return device;
+}
+
+void CopyToHost(const float* device, std::vector<float>& host) {
+  const std::size_t bytes = host.size() * sizeof(float);
+  CUDA_CHECK(cudaMemcpy(host.data(), device, bytes, cudaMemcpyDeviceToHost));
+}
+
+void FreeDevice(float* d_a, float* d_b, float* d_c) {
+  CUDA_CHECK(cudaFree(d_a));
+  CUDA_CHECK(cudaFree(d_b));
+  CUDA_CHECK(cudaFree(d_c));
+}
+
+// Запускает ядро выбранного режима и ждёт его завершения.
+void LaunchMatMul(const float* d_a, const float* d_b, float* d_c,
+                  const Problem& p, Mode mode) {
+  if (mode == Mode::kNaive) {
+    LaunchMatMulNaive(d_a, d_b, d_c, p.m, p.k, p.n, default_tile);
+  } else {
+    LaunchMatMulTiled(d_a, d_b, d_c, p.m, p.k, p.n, default_tile);
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 // C = A * B на GPU. При M = 0 или N = 0 матрица C пустая, при K = 0 — нулевая;
@@ -169,19 +196,10 @@ std::vector<float> RunGpu(const Problem& p, Mode mode) {
   }
   float* d_a = CopyToDevice(p.a);
   float* d_b = CopyToDevice(p.b);
-  float* d_c = nullptr;
-  const std::size_t c_bytes = c.size() * sizeof(float);
-  CUDA_CHECK(cudaMalloc(&d_c, c_bytes));
-  if (mode == Mode::kNaive) {
-    LaunchMatMulNaive(d_a, d_b, d_c, p.m, p.k, p.n, kDefaultTile);
-  } else {
-    LaunchMatMulTiled(d_a, d_b, d_c, p.m, p.k, p.n, kDefaultTile);
-  }
-  CUDA_CHECK(cudaDeviceSynchronize());
-  CUDA_CHECK(cudaMemcpy(c.data(), d_c, c_bytes, cudaMemcpyDeviceToHost));
-  CUDA_CHECK(cudaFree(d_a));
-  CUDA_CHECK(cudaFree(d_b));
-  CUDA_CHECK(cudaFree(d_c));
+  float* d_c = AllocateDevice(c.size());
+  LaunchMatMul(d_a, d_b, d_c, p, mode);
+  CopyToHost(d_c, c);
+  FreeDevice(d_a, d_b, d_c);
   return c;
 }
 
