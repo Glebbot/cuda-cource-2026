@@ -57,9 +57,9 @@ std::string ReadGrayPng(const std::string& path, GrayImage& image) {
   if (!IsSupported(state.info_png.color)) {
     return "expected an 8-bit RGB or grayscale PNG";
   }
-  constexpr auto kMaxSide =
+  constexpr auto max_side =
       static_cast<unsigned>(std::numeric_limits<int>::max());
-  if (width > kMaxSide || height > kMaxSide) {
+  if (width > max_side || height > max_side) {
     return "PNG dimensions exceed supported range";
   }
 

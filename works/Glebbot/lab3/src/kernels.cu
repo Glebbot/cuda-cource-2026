@@ -127,8 +127,8 @@ unsigned CeilDiv(unsigned value, unsigned divisor) {
 
 void LaunchSobel(const unsigned char* input, unsigned char* output, int width,
                  int height, dim3 block, SobelMode mode) {
-  constexpr unsigned kMaxGridY = 65535;
-  const unsigned step = kMaxGridY * block.y;
+  constexpr unsigned max_grid_y = 65535;
+  const unsigned step = max_grid_y * block.y;
   const unsigned rows = height;
   const unsigned cols = width;
   const std::size_t tile_bytes = (block.x + 2) * (block.y + 2);
@@ -137,7 +137,7 @@ void LaunchSobel(const unsigned char* input, unsigned char* output, int width,
   for (unsigned row = 0; row < rows; row += step) {
     const unsigned grid_y = CeilDiv(rows - row, block.y);
     const dim3 grid(CeilDiv(cols, block.x),
-                    grid_y < kMaxGridY ? grid_y : kMaxGridY);
+                    grid_y < max_grid_y ? grid_y : max_grid_y);
     if (mode == SobelMode::kShared) {
       SobelShared<<<grid, block, tile_bytes>>>(input, output, cols, rows, row);
     } else {
