@@ -1,0 +1,10 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+enum class SobelMode { kGlobal, kShared };
+
+// Width and height are positive. Input and output have width * height bytes
+// each.
+void LaunchSobel(const unsigned char* input, unsigned char* output, int width,
+                 int height, dim3 block, SobelMode mode);
