@@ -88,8 +88,9 @@ GrayImage RunGpu(const GrayImage& input, SobelMode mode) {
   CUDA_CHECK(cudaMalloc(&device_output, bytes));
   CUDA_CHECK(cudaMemcpy(device_input, input.pixels.data(), bytes,
                         cudaMemcpyHostToDevice));
-  LaunchSobel(device_input, device_output, input.width, input.height,
-              dim3(16, 16), mode);
+  const dim3 block = mode == SobelMode::kShared ? dim3(32, 8) : dim3(16, 16);
+  LaunchSobel(device_input, device_output, input.width, input.height, block,
+              mode);
   CUDA_CHECK(cudaMemcpy(output.pixels.data(), device_output, bytes,
                         cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaFree(device_output));

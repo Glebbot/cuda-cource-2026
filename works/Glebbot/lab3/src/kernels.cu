@@ -1,5 +1,7 @@
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 #include "cuda_check.h"
 #include "kernels.h"
@@ -41,7 +43,6 @@ __global__ void SobelGlobal(const unsigned char* input, unsigned char* output,
   output[index] = SobelAt(middle - width, middle, middle + width);
 }
 
-#if defined(LAB3_BASELINE_TILE)
 __device__ void LoadTile(const unsigned char* input, unsigned char* tile,
                          unsigned width, unsigned height, unsigned base_y,
                          unsigned pitch) {
@@ -58,42 +59,108 @@ __device__ void LoadTile(const unsigned char* input, unsigned char* tile,
     tile[i] = x < width && y < height ? input[row * width + x] : 0;
   }
 }
-#else
+
 __device__ unsigned char ReadPixel(const unsigned char* input, unsigned width,
                                    unsigned height, unsigned x, unsigned y) {
   const std::size_t row = y;
   return x < width && y < height ? input[row * width + x] : 0;
 }
 
-__device__ void LoadTileRow(const unsigned char* input, unsigned char* row,
-                            unsigned width, unsigned height, unsigned x,
-                            unsigned y) {
-  const unsigned tx = threadIdx.x;
-  row[tx + 1] = ReadPixel(input, width, height, x, y);
-  if (tx == 0) {
-    row[0] = ReadPixel(input, width, height, x - 1, y);
+constexpr unsigned tile_width = 32;
+constexpr unsigned block_height = 8;
+constexpr unsigned packed_pixels = 4;
+constexpr unsigned packed_tile_width = tile_width * packed_pixels;
+
+struct alignas(packed_pixels) PixelGroup {
+  unsigned char pixels[packed_pixels];
+};
+
+__device__ PixelGroup LoadGroup(const unsigned char* row, unsigned remaining) {
+  PixelGroup group{};
+  if (remaining >= packed_pixels &&
+      reinterpret_cast<std::uintptr_t>(row) % packed_pixels == 0) {
+    memcpy(&group, __builtin_assume_aligned(row, packed_pixels), sizeof(group));
+  } else {
+    for (unsigned i = 0; i < packed_pixels && i < remaining; ++i) {
+      group.pixels[i] = row[i];
+    }
   }
-  if (tx == blockDim.x - 1) {
-    row[tx + 2] = ReadPixel(input, width, height, x + 1, y);
+  return group;
+}
+
+__device__ void StoreGroup(unsigned char* row, unsigned remaining,
+                           const PixelGroup& group) {
+  if (remaining >= packed_pixels &&
+      reinterpret_cast<std::uintptr_t>(row) % packed_pixels == 0) {
+    memcpy(__builtin_assume_aligned(row, packed_pixels), &group, sizeof(group));
+  } else {
+    for (unsigned i = 0; i < packed_pixels && i < remaining; ++i) {
+      row[i] = group.pixels[i];
+    }
   }
 }
 
-__device__ void LoadTile(const unsigned char* input, unsigned char* tile,
-                         unsigned width, unsigned height, unsigned base_y,
-                         unsigned pitch) {
-  const unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
-  const unsigned ty = threadIdx.y;
-  const unsigned y = base_y + ty;
-  LoadTileRow(input, tile + (ty + 1) * pitch, width, height, x, y);
-  // The end threads of these same rows also fill the four halo corners.
-  if (ty == 0) {
-    LoadTileRow(input, tile, width, height, x, y - 1);
-  }
-  if (ty == blockDim.y - 1) {
-    LoadTileRow(input, tile + (ty + 2) * pitch, width, height, x, y + 1);
-  }
+struct PackedWindowRow {
+  unsigned char pixels[packed_pixels + 2];
+};
+
+__device__ PackedWindowRow LoadPackedWindow(const PixelGroup* center) {
+  const auto group = center[0];
+  return {{center[-1].pixels[packed_pixels - 1], group.pixels[0],
+           group.pixels[1], group.pixels[2], group.pixels[3],
+           center[1].pixels[0]}};
 }
-#endif
+
+__global__ void SobelSharedPacked(const unsigned char* input,
+                                  unsigned char* output, unsigned width,
+                                  unsigned height, unsigned first_row) {
+  constexpr unsigned pitch = tile_width + 2;
+  constexpr unsigned tile_height = block_height + 2;
+  __shared__ PixelGroup tile[tile_height][pitch];
+  const unsigned base_x = blockIdx.x * packed_tile_width;
+  const unsigned base_y = first_row + blockIdx.y * block_height;
+  const unsigned x = base_x + threadIdx.x * packed_pixels;
+  const unsigned c = threadIdx.x + 1;
+
+  for (unsigned r = threadIdx.y; r < tile_height; r += block_height) {
+    const unsigned y = base_y + r - 1;
+    const std::size_t row = y;
+    tile[r][c] = x < width && y < height
+                     ? LoadGroup(input + row * width + x, width - x)
+                     : PixelGroup{};
+  }
+  // Only the byte next to the body is used in each side halo group.
+  if (threadIdx.y == 0 && threadIdx.x < 2 * tile_height) {
+    const unsigned r = threadIdx.x / 2;
+    const unsigned y = base_y + r - 1;
+    if (threadIdx.x % 2 == 0) {
+      tile[r][0].pixels[packed_pixels - 1] =
+          ReadPixel(input, width, height, base_x - 1, y);
+    } else {
+      tile[r][pitch - 1].pixels[0] =
+          ReadPixel(input, width, height, base_x + packed_tile_width, y);
+    }
+  }
+  __syncthreads();
+
+  const unsigned y = base_y + threadIdx.y;
+  if (x >= width || y >= height) {
+    return;
+  }
+  const auto top = LoadPackedWindow(&tile[threadIdx.y][c]);
+  const auto middle = LoadPackedWindow(&tile[threadIdx.y + 1][c]);
+  const auto bottom = LoadPackedWindow(&tile[threadIdx.y + 2][c]);
+  PixelGroup result{};
+  for (unsigned i = 0; i < packed_pixels; ++i) {
+    const unsigned column = x + i;
+    if (column < width && !IsBorder(column, y, width, height)) {
+      result.pixels[i] =
+          SobelAt(top.pixels + i, middle.pixels + i, bottom.pixels + i);
+    }
+  }
+  const std::size_t row = y;
+  StoreGroup(output + row * width + x, width - x, result);
+}
 
 __global__ void SobelShared(const unsigned char* input, unsigned char* output,
                             unsigned width, unsigned height,
@@ -123,26 +190,41 @@ unsigned CeilDiv(unsigned value, unsigned divisor) {
   return 1 + (value - 1) / divisor;
 }
 
+void LaunchBands(const unsigned char* input, unsigned char* output,
+                 unsigned width, unsigned height, dim3 block, SobelMode mode,
+                 bool packed) {
+  constexpr unsigned max_grid_y = 65535;
+  const unsigned block_columns = packed ? packed_tile_width : block.x;
+  for (unsigned row = 0; row < height;) {
+    const unsigned remaining = CeilDiv(height - row, block.y);
+    const dim3 grid(CeilDiv(width, block_columns),
+                    remaining < max_grid_y ? remaining : max_grid_y);
+    if (packed) {
+      SobelSharedPacked<<<grid, block>>>(input, output, width, height, row);
+    } else if (mode == SobelMode::kShared) {
+      const std::size_t tile_bytes = (block.x + 2) * (block.y + 2);
+      SobelShared<<<grid, block, tile_bytes>>>(input, output, width, height,
+                                               row);
+    } else {
+      SobelGlobal<<<grid, block>>>(input, output, width, height, row);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (grid.y == remaining) {
+      break;
+    }
+    row += grid.y * block.y;
+  }
+}
+
 }  // namespace
 
 void LaunchSobel(const unsigned char* input, unsigned char* output, int width,
                  int height, dim3 block, SobelMode mode) {
-  constexpr unsigned max_grid_y = 65535;
-  const unsigned step = max_grid_y * block.y;
-  const unsigned rows = height;
-  const unsigned cols = width;
-  const std::size_t tile_bytes = (block.x + 2) * (block.y + 2);
-  // CUDA limits grid.y; split exceptionally tall images into bands of whole
-  // blocks.
-  for (unsigned row = 0; row < rows; row += step) {
-    const unsigned grid_y = CeilDiv(rows - row, block.y);
-    const dim3 grid(CeilDiv(cols, block.x),
-                    grid_y < max_grid_y ? grid_y : max_grid_y);
-    if (mode == SobelMode::kShared) {
-      SobelShared<<<grid, block, tile_bytes>>>(input, output, cols, rows, row);
-    } else {
-      SobelGlobal<<<grid, block>>>(input, output, cols, rows, row);
-    }
-    CUDA_CHECK(cudaGetLastError());
-  }
+#ifdef LAB3_BASELINE_TILE
+  constexpr bool packed = false;
+#else
+  const bool packed = mode == SobelMode::kShared && block.x == tile_width &&
+                      block.y == block_height && block.z == 1;
+#endif
+  LaunchBands(input, output, width, height, block, mode, packed);
 }

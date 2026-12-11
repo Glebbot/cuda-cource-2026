@@ -2,7 +2,7 @@
 
 Запуск из каталога лабораторной после сборки:
     python3 tests/check.py build/submission [--photo /path/to/photo.png]
-Без --photo используется фото из материалов курса; сеть не нужна.
+Без --photo используется data/shtuchka.png из этой лабораторной; сеть не нужна.
 """
 
 import argparse
@@ -17,10 +17,8 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-REPO = Path(__file__).resolve().parents[4]
-DEFAULT_PHOTO = REPO / "works/Ovoshchko/lab3/data/mont-mercou-700x300.png"
+DEFAULT_PHOTO = Path(__file__).resolve().parents[1] / "data/shtuchka.png"
 TOLERANCE = 5
-MODES = ("global", "shared")
 KX = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
 KY = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]])
 PNG_IHDR = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
@@ -53,16 +51,44 @@ def test_images(photo: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
     yield "vertical step", step
     yield "horizontal step", step.T
     yield "ramp", np.tile(np.arange(67, dtype=np.uint8) * 2, (31, 1))
+    # Straddle tile corners and four-pixel boundaries; the final tiles are partial.
+    impulses = np.zeros((67, 641), dtype=np.uint8)
+    for y in (8, 16, 32, 64):
+        for x in (4, 32, 64, 128):
+            impulses[y - 1, x - 1] = 45
+            impulses[y, x] = 70
+    yield "tile impulses", impulses
     for height, width in [(1, 1), (1, 7), (7, 1), (2, 9), (9, 2), (3, 5), (65, 129)]:
         yield "random gray", rng.integers(0, 256, (height, width), dtype=np.uint8)
+    # Exact and partial tiles, plus all row-stride residues modulo four.
+    for height, width in [
+        (31, 31),
+        (32, 32),
+        (33, 33),
+        (34, 34),
+        (63, 63),
+        (64, 64),
+        (65, 65),
+        (63, 127),
+        (64, 128),
+        (65, 129),
+    ]:
+        yield "tile boundary", rng.integers(0, 64, (height, width), dtype=np.uint8)
     # Небольшой контраст: насыщение модуля не скрывает ошибки перевода RGB.
-    yield "low-contrast RGB", rng.integers(0, 64, (37, 71, 3), dtype=np.uint8)
+    yield "thin gray", rng.integers(0, 64, (67, 3), dtype=np.uint8)
+    yield "low-contrast RGB", rng.integers(0, 64, (67, 641, 3), dtype=np.uint8)
     yield "photo RGB", photo
     yield "photo gray", to_gray(photo)
 
 
-def run(binary: Path, *args: Path | str) -> subprocess.CompletedProcess:
-    return subprocess.run([str(binary), *map(str, args)], capture_output=True)
+def run(binary: Path, *args: Path | str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(binary), *map(str, args)],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+    )
 
 
 def read_output(path: Path, shape: tuple[int, int]) -> np.ndarray:
@@ -83,32 +109,42 @@ def read_output(path: Path, shape: tuple[int, int]) -> np.ndarray:
 
 
 def check_image(
-    binary: Path, inp: Path, out: Path, expected: np.ndarray, name: str, mode: str | None
-) -> bool:
+    binary: Path,
+    inp: Path,
+    out: Path,
+    expected: np.ndarray,
+    name: str,
+    mode: str | None,
+    baseline: np.ndarray | None = None,
+) -> np.ndarray | None:
     height, width = expected.shape
     label = f"{name:<17} {width:>4}x{height:<4} mode={mode or 'default':<7}"
-    extra = ("--mode", mode) if mode is not None else ()
-    proc = run(binary, "--input", inp, "--output", out, *extra)
+    if mode is None:
+        proc = run(binary, "--input", inp.name, "--output", out.name, cwd=inp.parent)
+    else:
+        proc = run(binary, "--input", inp, "--output", out, "--mode", mode)
     if proc.returncode != 0:
         error = proc.stderr.decode(errors="replace").strip()
         print(f"FAIL {label} exit={proc.returncode}: {error}")
-        return False
+        return None
     try:
         got = read_output(out, expected.shape)
     except (OSError, ValueError) as exc:
         print(f"FAIL {label} output: {exc}")
-        return False
+        return None
 
     diff = np.abs(got.astype(np.int16) - expected.astype(np.int16))
     differing = np.count_nonzero(diff)
     border_bad = differing - np.count_nonzero(diff[1:-1, 1:-1])
     over_tol = np.count_nonzero(diff > TOLERANCE)
-    ok = border_bad == 0 and over_tol == 0
+    changed = np.count_nonzero(got != baseline) if baseline is not None else 0
+    ok = not (border_bad or over_tol or changed)
+    status = "OK  " if ok else "FAIL"
     print(
-        f"{'OK  ' if ok else 'FAIL'} {label} PNG=gray8 max_err={diff.max():3} "
-        f"differing={differing:6} over_tol={over_tol:5} border_nonzero={border_bad}"
+        f"{status} {label} PNG=gray8 max_err={diff.max()} differing={differing} "
+        f"over_tol={over_tol} border_nonzero={border_bad} different_from_global={changed}"
     )
-    return ok
+    return got if ok else None
 
 
 def bad_pngs(folder: Path) -> Iterator[Path]:
@@ -150,7 +186,13 @@ def check_cli(binary: Path, folder: Path, valid: Path) -> bool:
         ("missing --output", ["--input", valid], 2),
         ("missing --mode value", [*io, "--mode"], 2),
         ("unknown mode", [*io, "--mode", "fast"], 2),
-        ("unknown flag", [*io, "--unknown"], 2),
+        ("unknown flag", [*io, "--unknown", "value"], 2),
+        ("help with arguments", ["--help", *io], 2),
+        ("missing input value", ["--output", out, "--input"], 2),
+        ("missing output value", ["--input", valid, "--output"], 2),
+        ("duplicate input", [*io, "--input", valid], 2),
+        ("duplicate output", [*io, "--output", out], 2),
+        ("duplicate mode", [*io, "--mode", "global", "--mode", "shared"], 2),
         ("nonexistent input", ["--input", folder / "missing.png", "--output", out], 2),
         ("output is a directory", ["--input", valid, "--output", folder], 1),
     ]
@@ -158,9 +200,22 @@ def check_cli(binary: Path, folder: Path, valid: Path) -> bool:
     ok = True
     for name, args, expected in cases:
         proc = run(binary, *args)
-        match = proc.returncode == expected
+        if name == "help":
+            tokens = (
+                b"--input",
+                b"--output",
+                b"--mode",
+                b"global",
+                b"shared",
+                b"png",
+            )
+            missing = [token.decode() for token in tokens if token not in proc.stdout.lower()]
+            detail = f"missing help terms: {', '.join(missing)}" if missing else ""
+        else:
+            detail = "missing stderr diagnostic" if not proc.stderr.strip() else ""
+        match = proc.returncode == expected and not detail
         status = "OK  " if match else "FAIL"
-        print(f"{status} {name:<22} exit={proc.returncode} expected={expected}")
+        print(f"{status} {name:<22} exit={proc.returncode} expected={expected} {detail}".rstrip())
         ok &= match
     return ok
 
@@ -187,10 +242,22 @@ def main() -> int:
             inp = folder / f"input_{index}.png"
             Image.fromarray(pixels).save(inp)
             expected = reference(pixels)
-            modes = (*MODES, None) if name == "photo RGB" else MODES
+            modes = ("global", "shared", None) if name == "photo RGB" else ("global", "shared")
+            baseline = None
+            passed = True
+            labels = []
             for mode in modes:
-                out = folder / f"output_{index}_{mode or 'default'}.png"
-                ok &= check_image(binary, inp, out, expected, name, mode)
+                label = mode or "default"
+                labels.append(label)
+                out = folder / f"output_{index}_{label}.png"
+                got = check_image(binary, inp, out, expected, name, mode, baseline)
+                if mode == "global":
+                    baseline = got
+                passed &= got is not None
+            if passed:
+                height, width = expected.shape
+                print(f"OK   {name} {width}x{height}: {', '.join(labels)}")
+            ok &= passed
         ok &= check_cli(binary, folder, folder / "input_0.png")
     print("ALL OK" if ok else "SOME TESTS FAILED")
     return 0 if ok else 1

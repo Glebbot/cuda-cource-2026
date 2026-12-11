@@ -141,13 +141,26 @@ void SetOption(Options& options, std::string_view key, std::string_view value) {
   }
 }
 
+const char* KernelName(SobelMode mode, dim3 block) {
+  if (mode == SobelMode::kGlobal) {
+    return "global";
+  }
+#ifndef LAB3_BASELINE_TILE
+  if (block.x == 32 && block.y == 8) {
+    return "shared-packed";
+  }
+#endif
+  return "shared-linear";
+}
+
 Options ParseOptions(int argc, char** argv) {
   Options options;
-  for (int i = 1; i < argc; i += 2) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view key = argv[i];
     if (i + 1 == argc || std::string_view(argv[i + 1]).substr(0, 2) == "--") {
-      throw std::invalid_argument("missing value for " + std::string(argv[i]));
+      throw std::invalid_argument("missing value for " + std::string(key));
     }
-    SetOption(options, argv[i], argv[i + 1]);
+    SetOption(options, key, argv[++i]);
   }
   return options;
 }
@@ -215,9 +228,8 @@ void BenchKernel(const Options& options, Events events, const Buffers& buffers,
   }
   const Stats stats =
       TimeGpu(events, options.samples, options.iterations, launch);
-  const char* name = mode == SobelMode::kGlobal ? "global" : "shared";
-  std::printf("| %s | %ux%u | %.6f | %.6f | %.6f |\n", name, block.x, block.y,
-              stats.median, stats.min, stats.max);
+  std::printf("| %s | %ux%u | %.6f | %.6f | %.6f |\n", KernelName(mode, block),
+              block.x, block.y, stats.median, stats.min, stats.max);
 }
 
 void BenchKernels(const Options& options, Events events, const Buffers& buffers,
