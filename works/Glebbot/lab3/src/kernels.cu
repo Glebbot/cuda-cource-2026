@@ -111,18 +111,17 @@ __device__ PackedWindowRow LoadPackedWindow(const PixelGroup* center) {
            center[1].pixels[0]}};
 }
 
-__global__ void SobelSharedPacked(const unsigned char* input,
-                                  unsigned char* output, unsigned width,
-                                  unsigned height, unsigned first_row) {
-  constexpr unsigned pitch = tile_width + 2;
-  constexpr unsigned tile_height = block_height + 2;
-  __shared__ PixelGroup tile[tile_height][pitch];
-  const unsigned base_x = blockIdx.x * packed_tile_width;
-  const unsigned base_y = first_row + blockIdx.y * block_height;
+constexpr unsigned packed_pitch = tile_width + 2;
+constexpr unsigned packed_tile_height = block_height + 2;
+
+__device__ void LoadPackedTile(const unsigned char* input,
+                               PixelGroup (*tile)[packed_pitch], unsigned width,
+                               unsigned height, unsigned base_x,
+                               unsigned base_y) {
   const unsigned x = base_x + threadIdx.x * packed_pixels;
   const unsigned c = threadIdx.x + 1;
 
-  for (unsigned r = threadIdx.y; r < tile_height; r += block_height) {
+  for (unsigned r = threadIdx.y; r < packed_tile_height; r += block_height) {
     const unsigned y = base_y + r - 1;
     const std::size_t row = y;
     tile[r][c] = x < width && y < height
@@ -130,20 +129,31 @@ __global__ void SobelSharedPacked(const unsigned char* input,
                      : PixelGroup{};
   }
   // Only the byte next to the body is used in each side halo group.
-  if (threadIdx.y == 0 && threadIdx.x < 2 * tile_height) {
+  if (threadIdx.y == 0 && threadIdx.x < 2 * packed_tile_height) {
     const unsigned r = threadIdx.x / 2;
     const unsigned y = base_y + r - 1;
     if (threadIdx.x % 2 == 0) {
       tile[r][0].pixels[packed_pixels - 1] =
           ReadPixel(input, width, height, base_x - 1, y);
     } else {
-      tile[r][pitch - 1].pixels[0] =
+      tile[r][packed_pitch - 1].pixels[0] =
           ReadPixel(input, width, height, base_x + packed_tile_width, y);
     }
   }
+}
+
+__global__ void SobelSharedPacked(const unsigned char* input,
+                                  unsigned char* output, unsigned width,
+                                  unsigned height, unsigned first_row) {
+  __shared__ PixelGroup tile[packed_tile_height][packed_pitch];
+  const unsigned base_x = blockIdx.x * packed_tile_width;
+  const unsigned base_y = first_row + blockIdx.y * block_height;
+  LoadPackedTile(input, tile, width, height, base_x, base_y);
   __syncthreads();
 
+  const unsigned x = base_x + threadIdx.x * packed_pixels;
   const unsigned y = base_y + threadIdx.y;
+  const unsigned c = threadIdx.x + 1;
   if (x >= width || y >= height) {
     return;
   }
