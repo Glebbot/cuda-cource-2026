@@ -38,17 +38,17 @@ class Handle {
   T value_{};
 };
 
-constexpr float kOne = 1.0f;
-constexpr float kZero = 0.0f;
+constexpr float one = 1.0f;
+constexpr float zero = 0.0f;
 
 }  // namespace
 
 Params InitialWeights(std::uint32_t seed) {
   Params params{};
   std::mt19937 rng(seed);
-  const float limit = std::sqrt(6.0f / (1 + kHidden));
-  for (int offset : {kW1, kW2}) {
-    for (int i = 0; i < kHidden; ++i) {
+  const float limit = std::sqrt(6.0f / (1 + hidden_size));
+  for (int offset : {w1_offset, w2_offset}) {
+    for (int i = 0; i < hidden_size; ++i) {
       // Fixed RNG-to-float mapping instead of implementation-defined
       // distributions.
       const float unit = static_cast<float>(rng() >> 8) * (1.0f / 16777216.0f);
@@ -70,18 +70,18 @@ struct Mlp::Impl {
       hidden;
   int capacity;
   int descriptor_batch = 0;
-  Buffer p{kParamCount}, g{kParamCount};
+  Buffer p{param_count}, g{param_count};
   Buffer z, h, out, dy, dh, dz, squares;
   Reduce reduce;
 
   Impl(int batch, const Params& params)
       : capacity(batch),
-        z(static_cast<std::size_t>(batch) * kHidden),
-        h(static_cast<std::size_t>(batch) * kHidden),
+        z(static_cast<std::size_t>(batch) * hidden_size),
+        h(static_cast<std::size_t>(batch) * hidden_size),
         out(batch),
         dy(batch),
-        dh(static_cast<std::size_t>(batch) * kHidden),
-        dz(static_cast<std::size_t>(batch) * kHidden),
+        dh(static_cast<std::size_t>(batch) * hidden_size),
+        dz(static_cast<std::size_t>(batch) * hidden_size),
         squares(batch),
         reduce(batch) {
     BlasOk(cublasSetStream(blas, stream));
@@ -94,8 +94,8 @@ struct Mlp::Impl {
 
   void Gemm(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
             const float* a, int lda, const float* b, int ldb, float* c) {
-    BlasOk(cublasSgemm(blas, ta, tb, m, n, k, &kOne, a, lda, b, ldb, &kZero, c,
-                       m));
+    BlasOk(
+        cublasSgemm(blas, ta, tb, m, n, k, &one, a, lda, b, ldb, &zero, c, m));
   }
 };
 
@@ -112,19 +112,20 @@ const float* Mlp::Forward(const float* x, int batch) {
   const Range range("forward");
   if (batch != m.descriptor_batch) {
     DnnOk(cudnnSetTensor4dDescriptor(m.hidden, CUDNN_TENSOR_NCHW,
-                                     CUDNN_DATA_FLOAT, batch, kHidden, 1, 1));
+                                     CUDNN_DATA_FLOAT, batch, hidden_size, 1,
+                                     1));
     m.descriptor_batch = batch;
   }
   const float* p = m.p.Data();
   // [hidden, batch] column-major is [batch, hidden, 1, 1] NCHW in memory.
-  m.Gemm(CUBLAS_OP_N, CUBLAS_OP_N, kHidden, batch, 1, p + kW1, kHidden, x, 1,
-         m.z.Data());
-  AddBias(m.z.Data(), p + kB1, kHidden, batch, m.stream);
-  DnnOk(cudnnActivationForward(m.dnn, m.activation, &kOne, m.hidden, m.z.Data(),
-                               &kZero, m.hidden, m.h.Data()));
-  m.Gemm(CUBLAS_OP_N, CUBLAS_OP_N, 1, batch, kHidden, p + kW2, 1, m.h.Data(),
-         kHidden, m.out.Data());
-  AddBias(m.out.Data(), p + kB2, 1, batch, m.stream);
+  m.Gemm(CUBLAS_OP_N, CUBLAS_OP_N, hidden_size, batch, 1, p + w1_offset,
+         hidden_size, x, 1, m.z.Data());
+  AddBias(m.z.Data(), p + b1_offset, hidden_size, batch, m.stream);
+  DnnOk(cudnnActivationForward(m.dnn, m.activation, &one, m.hidden, m.z.Data(),
+                               &zero, m.hidden, m.h.Data()));
+  m.Gemm(CUBLAS_OP_N, CUBLAS_OP_N, 1, batch, hidden_size, p + w2_offset, 1,
+         m.h.Data(), hidden_size, m.out.Data());
+  AddBias(m.out.Data(), p + b2_offset, 1, batch, m.stream);
   return m.out.Data();
 }
 
@@ -147,25 +148,26 @@ const float* Mlp::Step(const float* x, const float* target, int batch, float lr,
   {
     const Range range("backward");
     // dW2 = dY H^T, dH = W2^T dY, dW1 = dZ X^T. dY is already averaged.
-    m.Gemm(CUBLAS_OP_N, CUBLAS_OP_T, 1, kHidden, batch, m.dy.Data(), 1,
-           m.h.Data(), kHidden, g + kW2);
-    SumBias(m.dy.Data(), g + kB2, 1, batch, m.stream);
-    m.Gemm(CUBLAS_OP_T, CUBLAS_OP_N, kHidden, batch, 1, p + kW2, 1, m.dy.Data(),
-           1, m.dh.Data());
-    DnnOk(cudnnActivationBackward(m.dnn, m.activation, &kOne, m.hidden,
+    m.Gemm(CUBLAS_OP_N, CUBLAS_OP_T, 1, hidden_size, batch, m.dy.Data(), 1,
+           m.h.Data(), hidden_size, g + w2_offset);
+    SumBias(m.dy.Data(), g + b2_offset, 1, batch, m.stream);
+    m.Gemm(CUBLAS_OP_T, CUBLAS_OP_N, hidden_size, batch, 1, p + w2_offset, 1,
+           m.dy.Data(), 1, m.dh.Data());
+    DnnOk(cudnnActivationBackward(m.dnn, m.activation, &one, m.hidden,
                                   m.h.Data(), m.hidden, m.dh.Data(), m.hidden,
-                                  m.z.Data(), &kZero, m.hidden, m.dz.Data()));
-    m.Gemm(CUBLAS_OP_N, CUBLAS_OP_T, kHidden, 1, batch, m.dz.Data(), kHidden, x,
-           1, g + kW1);
-    SumBias(m.dz.Data(), g + kB1, kHidden, batch, m.stream);
+                                  m.z.Data(), &zero, m.hidden, m.dz.Data()));
+    m.Gemm(CUBLAS_OP_N, CUBLAS_OP_T, hidden_size, 1, batch, m.dz.Data(),
+           hidden_size, x, 1, g + w1_offset);
+    SumBias(m.dz.Data(), g + b1_offset, hidden_size, batch, m.stream);
   }
   if (lr != 0.0f) {
     const Range range("sgd");
     if (fused_update) {
-      Sgd(p, g, kParamCount, lr, m.stream);
+      Sgd(p, g, param_count, lr, m.stream);
     } else {
-      for (int offset : {kW1, kB1, kW2, kB2}) {
-        Sgd(p + offset, g + offset, offset == kB2 ? 1 : kHidden, lr, m.stream);
+      for (int offset : {w1_offset, b1_offset, w2_offset, b2_offset}) {
+        Sgd(p + offset, g + offset, offset == b2_offset ? 1 : hidden_size, lr,
+            m.stream);
       }
     }
   }

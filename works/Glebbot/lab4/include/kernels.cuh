@@ -4,7 +4,7 @@
 
 namespace lab4 {
 
-inline constexpr int kBlock = 256;
+inline constexpr int block_size = 256;
 
 void AddBias(float* values, const float* bias, int channels, int batch,
              cudaStream_t stream);

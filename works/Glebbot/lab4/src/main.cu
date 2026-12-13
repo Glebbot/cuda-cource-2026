@@ -21,8 +21,8 @@ namespace {
 namespace fs = std::filesystem;
 using namespace lab4;
 
-constexpr int kMaxBatch = 65536;
-constexpr auto kCheckpoint = "LAB4_MLP_V1";
+constexpr int max_batch_size = 65536;
+constexpr auto checkpoint_magic = "LAB4_MLP_V1";
 
 struct InputError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -67,6 +67,44 @@ std::istringstream Parser(const std::string& line) {
   return in;
 }
 
+float ReadLearningRate(const std::string& value) {
+  auto in = Parser(value);
+  float lr = 0;
+  std::string extra;
+  if (!(in >> lr) || !std::isfinite(lr) || lr <= 0 || in >> extra) {
+    throw InputError("invalid value for --lr");
+  }
+  return lr;
+}
+
+void SetTrainingOption(Options& options, const std::string& flag,
+                       const std::string& value) {
+  if (flag == "--batch") {
+    options.batch = Integer<int>(value, flag);
+  } else if (flag == "--steps") {
+    options.steps = Integer<int>(value, flag);
+  } else if (flag == "--seed") {
+    options.seed = Integer<std::uint32_t>(value, flag);
+  } else if (flag == "--lr") {
+    options.lr = ReadLearningRate(value);
+  } else {
+    throw InputError("unknown option " + flag);
+  }
+}
+
+void ValidateOptions(const Options& options, bool train_flags) {
+  if (options.input.empty() || options.output.empty()) {
+    throw InputError("--input and --output are required");
+  }
+  if (options.mode != "train" && (options.mode != "eval" || train_flags)) {
+    throw InputError("invalid mode or training options used in eval");
+  }
+  if (options.batch < 1 || options.batch > max_batch_size ||
+      options.steps < 0) {
+    throw InputError("invalid batch size or step count");
+  }
+}
+
 Options Parse(int argc, char** argv) {
   Options options;
   bool train_flags = false;
@@ -82,36 +120,12 @@ Options Parse(int argc, char** argv) {
       options.output = value;
     } else if (flag == "--mode") {
       options.mode = value;
-    } else if (flag == "--batch") {
-      train_flags = true;
-      options.batch = Integer<int>(value, flag);
-    } else if (flag == "--steps") {
-      train_flags = true;
-      options.steps = Integer<int>(value, flag);
-    } else if (flag == "--seed") {
-      train_flags = true;
-      options.seed = Integer<std::uint32_t>(value, flag);
-    } else if (flag == "--lr") {
-      train_flags = true;
-      auto in = Parser(value);
-      std::string extra;
-      if (!(in >> options.lr) || !std::isfinite(options.lr) ||
-          options.lr <= 0 || in >> extra) {
-        throw InputError("invalid value for " + flag);
-      }
     } else {
-      throw InputError("unknown option " + flag);
+      SetTrainingOption(options, flag, value);
+      train_flags = true;
     }
   }
-  if (options.input.empty() || options.output.empty()) {
-    throw InputError("--input and --output are required");
-  }
-  if (options.mode != "train" && (options.mode != "eval" || train_flags)) {
-    throw InputError("invalid mode or training options used in eval");
-  }
-  if (options.batch < 1 || options.batch > kMaxBatch || options.steps < 0) {
-    throw InputError("invalid batch size or step count");
-  }
+  ValidateOptions(options, train_flags);
   return options;
 }
 
@@ -135,7 +149,7 @@ Dataset ReadData(const fs::path& path, bool train) {
       throw InputError("invalid input at line " +
                        std::to_string(data.x.size() + 1));
     }
-    data.x.push_back(x / kPi);
+    data.x.push_back(x / pi);
     if (train) {
       data.y.push_back(y);
     }
@@ -156,7 +170,7 @@ Params Load(const fs::path& path) {
   std::ifstream in(path);
   in.imbue(std::locale::classic());
   std::string magic;
-  if (!(in >> magic) || magic != kCheckpoint) {
+  if (!(in >> magic) || magic != checkpoint_magic) {
     throw InputError("invalid checkpoint header");
   }
   Params params;
@@ -185,37 +199,39 @@ void Save(const fs::path& path, const Params& params) {
     throw std::runtime_error("training produced non-finite weights");
   }
   auto out = OpenOutput(path);
-  out << kCheckpoint << '\n';
+  out << checkpoint_magic << '\n';
   for (float value : params) {
     out << value << '\n';
   }
   out.close();
 }
 
-void Train(const Options& options) {
-  Dataset data = ReadData(options.input, true);
-  auto params = InitialWeights(options.seed);
-  if (options.steps == 0) {
-    Save(options.output, params);
-    return;
-  }
+Dataset ShuffleSamples(const Dataset& data, std::mt19937& rng) {
   const auto count = data.x.size();
-  const auto batch = std::min<std::size_t>(options.batch, count);
-  std::mt19937 rng(options.seed);
   std::vector<std::size_t> order(count);
   std::iota(order.begin(), order.end(), std::size_t{0});
   std::shuffle(order.begin(), order.end(), rng);
-  std::vector<float> x(count), y(count);
+  Dataset shuffled{std::vector<float>(count), std::vector<float>(count)};
   for (std::size_t i = 0; i < count; ++i) {
-    x[i] = data.x[order[i]];
-    y[i] = data.y[order[i]];
+    shuffled.x[i] = data.x[order[i]];
+    shuffled.y[i] = data.y[order[i]];
   }
-  order.resize(1 + (count - 1) / batch);
+  return shuffled;
+}
+
+struct TrainingResult {
+  std::uint64_t examples;
+  float loss;
+};
+
+TrainingResult RunTraining(Mlp& model, const Dataset& data, std::size_t batch,
+                           std::mt19937& rng, const Options& options) {
+  const auto count = data.x.size();
+  std::vector<std::size_t> order(1 + (count - 1) / batch);
   std::iota(order.begin(), order.end(), std::size_t{0});
-  Mlp model(static_cast<int>(batch), params);
   Buffer dx(count), dy(count);
-  CopyToDevice(dx.Data(), x.data(), count, model.GetStream());
-  CopyToDevice(dy.Data(), y.data(), count, model.GetStream());
+  CopyToDevice(dx.Data(), data.x.data(), count, model.GetStream());
+  CopyToDevice(dy.Data(), data.y.data(), count, model.GetStream());
   const float* device_loss = nullptr;
   int steps = 0;
   std::uint64_t examples = 0;
@@ -237,9 +253,24 @@ void Train(const Options& options) {
   if (!std::isfinite(loss)) {
     throw std::runtime_error("training produced non-finite loss");
   }
+  return {examples, loss};
+}
+
+void Train(const Options& options) {
+  const auto data = ReadData(options.input, true);
+  const auto params = InitialWeights(options.seed);
+  if (options.steps == 0) {
+    Save(options.output, params);
+    return;
+  }
+  std::mt19937 rng(options.seed);
+  const auto shuffled = ShuffleSamples(data, rng);
+  const auto batch = std::min<std::size_t>(options.batch, shuffled.x.size());
+  Mlp model(static_cast<int>(batch), params);
+  const auto result = RunTraining(model, shuffled, batch, rng, options);
   Save(options.output, model.Weights());
-  std::cout << "updates=" << steps << " examples=" << examples
-            << " last_batch_mse=" << loss << '\n';
+  std::cout << "updates=" << options.steps << " examples=" << result.examples
+            << " last_batch_mse=" << result.loss << '\n';
 }
 
 void Eval(const Options& options) {

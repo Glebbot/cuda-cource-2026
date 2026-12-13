@@ -3,7 +3,7 @@
 namespace lab4 {
 namespace {
 
-int Blocks(int count) { return 1 + (count - 1) / kBlock; }
+int Blocks(int count) { return 1 + (count - 1) / block_size; }
 
 __global__ void AddBiasKernel(float* values, const float* bias, int channels,
                               int count) {
@@ -46,12 +46,12 @@ __global__ void SgdKernel(float* weights, const float* grad, int count,
 
 __global__ void ReduceKernel(const float* input, float* output, int count,
                              float scale) {
-  __shared__ float sums[kBlock];
+  __shared__ float sums[block_size];
   const int lane = threadIdx.x;
   const int i = blockIdx.x * blockDim.x + lane;
   sums[lane] = i < count ? input[i] : 0.0f;
   __syncthreads();
-  for (int stride = kBlock / 2; stride > 0; stride /= 2) {
+  for (int stride = block_size / 2; stride > 0; stride /= 2) {
     if (lane < stride) {
       sums[lane] += sums[lane + stride];
     }
@@ -67,8 +67,8 @@ __global__ void ReduceKernel(const float* input, float* output, int count,
 void AddBias(float* values, const float* bias, int channels, int batch,
              cudaStream_t stream) {
   const int count = batch * channels;
-  AddBiasKernel<<<Blocks(count), kBlock, 0, stream>>>(values, bias, channels,
-                                                      count);
+  AddBiasKernel<<<Blocks(count), block_size, 0, stream>>>(values, bias,
+                                                          channels, count);
   CudaOk(cudaGetLastError());
 }
 
@@ -80,14 +80,14 @@ void SumBias(const float* values, float* grad, int channels, int batch,
 
 void LossMap(const float* pred, const float* target, float* squares,
              float* grad, int batch, cudaStream_t stream) {
-  LossMapKernel<<<Blocks(batch), kBlock, 0, stream>>>(
+  LossMapKernel<<<Blocks(batch), block_size, 0, stream>>>(
       pred, target, squares, grad, batch, 2.0f / batch);
   CudaOk(cudaGetLastError());
 }
 
 void Sgd(float* weights, const float* grad, int count, float lr,
          cudaStream_t stream) {
-  SgdKernel<<<Blocks(count), kBlock, 0, stream>>>(weights, grad, count, lr);
+  SgdKernel<<<Blocks(count), block_size, 0, stream>>>(weights, grad, count, lr);
   CudaOk(cudaGetLastError());
 }
 
@@ -102,8 +102,8 @@ const float* Reduce::Run(const float* input, int count, float scale,
   float* dest = a_.Data();
   for (;;) {
     const int nblocks = Blocks(count);
-    ReduceKernel<<<nblocks, kBlock, 0, stream>>>(input, dest, count,
-                                                 nblocks == 1 ? scale : 1.0f);
+    ReduceKernel<<<nblocks, block_size, 0, stream>>>(
+        input, dest, count, nblocks == 1 ? scale : 1.0f);
     CudaOk(cudaGetLastError());
     if (nblocks == 1) {
       return dest;

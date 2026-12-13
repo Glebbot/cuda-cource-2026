@@ -8,14 +8,14 @@
 
 namespace lab4 {
 
-inline constexpr int kHidden = 16;
-inline constexpr int kW1 = 0;
-inline constexpr int kB1 = kW1 + kHidden;
-inline constexpr int kW2 = kB1 + kHidden;
-inline constexpr int kB2 = kW2 + kHidden;
-inline constexpr int kParamCount = kB2 + 1;
-inline constexpr float kPi = 3.14159265358979323846f;
-using Params = std::array<float, kParamCount>;
+inline constexpr int hidden_size = 16;
+inline constexpr int w1_offset = 0;
+inline constexpr int b1_offset = w1_offset + hidden_size;
+inline constexpr int w2_offset = b1_offset + hidden_size;
+inline constexpr int b2_offset = w2_offset + hidden_size;
+inline constexpr int param_count = b2_offset + 1;
+inline constexpr float pi = 3.14159265358979323846f;
+using Params = std::array<float, param_count>;
 
 Params InitialWeights(std::uint32_t seed);
 
