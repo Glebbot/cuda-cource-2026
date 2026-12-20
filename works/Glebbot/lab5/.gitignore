@@ -1,0 +1,4 @@
+/data/
+*.nsys-rep
+*.ncu-rep
+*.sqlite
