@@ -7,8 +7,8 @@
 
 namespace {
 
-constexpr unsigned int kThreads = 256;
-constexpr unsigned int kTileSize = 2 * kThreads;
+constexpr unsigned int block_threads = 256;
+constexpr unsigned int scan_tile_size = 2 * block_threads;
 
 void CheckCuda(cudaError_t status) {
   if (status != cudaSuccess) {
@@ -43,7 +43,9 @@ class DeviceBuffer {
   T* data_ = nullptr;
 };
 
-std::size_t BlocksFor(std::size_t size) { return 1 + (size - 1) / kTileSize; }
+std::size_t BlocksFor(std::size_t size) {
+  return 1 + (size - 1) / scan_tile_size;
+}
 
 unsigned int GridSize(std::size_t size) {
   const std::size_t blocks = BlocksFor(size);
@@ -61,30 +63,30 @@ __device__ std::size_t Count(std::size_t subtotal) { return subtotal; }
 template <typename T>
 __global__ void ScanTiles(const T* input, std::size_t* offsets,
                           std::size_t* totals, std::size_t size) {
-  __shared__ std::size_t tile[kTileSize];
+  __shared__ std::size_t tile[scan_tile_size];
   const unsigned int lane = threadIdx.x;
-  const std::size_t first = std::size_t{blockIdx.x} * kTileSize + lane;
-  const std::size_t second = first + kThreads;
+  const std::size_t first = std::size_t{blockIdx.x} * scan_tile_size + lane;
+  const std::size_t second = first + block_threads;
   tile[lane] = first < size ? Count(input[first]) : 0;
-  tile[lane + kThreads] = second < size ? Count(input[second]) : 0;
+  tile[lane + block_threads] = second < size ? Count(input[second]) : 0;
   __syncthreads();
 
-  for (unsigned int stride = 1; stride < kTileSize; stride *= 2) {
+  for (unsigned int stride = 1; stride < scan_tile_size; stride *= 2) {
     const unsigned int i = 2 * stride * (lane + 1) - 1;
-    if (i < kTileSize) {
+    if (i < scan_tile_size) {
       tile[i] += tile[i - stride];
     }
     __syncthreads();
   }
   if (lane == 0) {
-    totals[blockIdx.x] = tile[kTileSize - 1];
-    tile[kTileSize - 1] = 0;
+    totals[blockIdx.x] = tile[scan_tile_size - 1];
+    tile[scan_tile_size - 1] = 0;
   }
   __syncthreads();
 
-  for (unsigned int stride = kTileSize / 2; stride > 0; stride /= 2) {
+  for (unsigned int stride = scan_tile_size / 2; stride > 0; stride /= 2) {
     const unsigned int i = 2 * stride * (lane + 1) - 1;
-    if (i < kTileSize) {
+    if (i < scan_tile_size) {
       const std::size_t left = tile[i - stride];
       tile[i - stride] = tile[i];
       tile[i] += left;
@@ -95,15 +97,16 @@ __global__ void ScanTiles(const T* input, std::size_t* offsets,
     offsets[first] = tile[lane];
   }
   if (second < size) {
-    offsets[second] = tile[lane + kThreads];
+    offsets[second] = tile[lane + block_threads];
   }
 }
 
 __global__ void AddTileOffsets(const std::size_t* tile_offsets,
                                std::size_t* offsets, std::size_t size) {
   const std::size_t base = tile_offsets[blockIdx.x];
-  const std::size_t first = std::size_t{blockIdx.x} * kTileSize + threadIdx.x;
-  const std::size_t second = first + kThreads;
+  const std::size_t first =
+      std::size_t{blockIdx.x} * scan_tile_size + threadIdx.x;
+  const std::size_t second = first + block_threads;
   if (first < size) {
     offsets[first] += base;
   }
@@ -126,23 +129,24 @@ void Scan(const T* input, std::size_t* offsets, std::size_t size,
           std::size_t* workspace, std::size_t* total) {
   const unsigned int blocks = GridSize(size);
   if (blocks == 1) {
-    ScanTiles<<<1, kThreads>>>(input, offsets, total, size);
+    ScanTiles<<<1, block_threads>>>(input, offsets, total, size);
     CheckCuda(cudaGetLastError());
     return;
   }
   std::size_t* tile_totals = workspace;
   std::size_t* tile_offsets = tile_totals + blocks;
-  ScanTiles<<<blocks, kThreads>>>(input, offsets, tile_totals, size);
+  ScanTiles<<<blocks, block_threads>>>(input, offsets, tile_totals, size);
   CheckCuda(cudaGetLastError());
   Scan(tile_totals, tile_offsets, blocks, tile_offsets + blocks, total);
-  AddTileOffsets<<<blocks, kThreads>>>(tile_offsets, offsets, size);
+  AddTileOffsets<<<blocks, block_threads>>>(tile_offsets, offsets, size);
   CheckCuda(cudaGetLastError());
 }
 
 __global__ void MakeErrorMask(const int* predictions, const int* labels,
                               int* mask, std::size_t size) {
-  const std::size_t first = std::size_t{blockIdx.x} * kTileSize + threadIdx.x;
-  const std::size_t second = first + kThreads;
+  const std::size_t first =
+      std::size_t{blockIdx.x} * scan_tile_size + threadIdx.x;
+  const std::size_t second = first + block_threads;
   if (first < size) {
     mask[first] = predictions[first] != labels[first];
   }
@@ -153,8 +157,9 @@ __global__ void MakeErrorMask(const int* predictions, const int* labels,
 
 __global__ void ScatterIndices(const int* mask, const std::size_t* offsets,
                                std::size_t* indices, std::size_t size) {
-  const std::size_t first = std::size_t{blockIdx.x} * kTileSize + threadIdx.x;
-  const std::size_t second = first + kThreads;
+  const std::size_t first =
+      std::size_t{blockIdx.x} * scan_tile_size + threadIdx.x;
+  const std::size_t second = first + block_threads;
   if (first < size && mask[first] != 0) {
     indices[offsets[first]] = first;
   }
@@ -179,8 +184,8 @@ std::vector<std::size_t> CompactDeviceMask(const int* mask, std::size_t size) {
   }
   std::vector<std::size_t> indices(count);
   DeviceBuffer<std::size_t> device_indices(count);
-  ScatterIndices<<<blocks, kThreads>>>(mask, offsets.Data(),
-                                       device_indices.Data(), size);
+  ScatterIndices<<<blocks, block_threads>>>(mask, offsets.Data(),
+                                            device_indices.Data(), size);
   CheckCuda(cudaGetLastError());
   CheckCuda(cudaMemcpy(indices.data(), device_indices.Data(),
                        count * sizeof(std::size_t), cudaMemcpyDeviceToHost));
@@ -207,8 +212,8 @@ std::vector<std::size_t> ErrorIndices(const std::vector<int>& predictions,
                        size * sizeof(int), cudaMemcpyHostToDevice));
   CheckCuda(cudaMemcpy(device_labels.Data(), labels.data(), size * sizeof(int),
                        cudaMemcpyHostToDevice));
-  MakeErrorMask<<<blocks, kThreads>>>(device_predictions.Data(),
-                                      device_labels.Data(), mask.Data(), size);
+  MakeErrorMask<<<blocks, block_threads>>>(
+      device_predictions.Data(), device_labels.Data(), mask.Data(), size);
   CheckCuda(cudaGetLastError());
   return CompactDeviceMask(mask.Data(), size);
 }

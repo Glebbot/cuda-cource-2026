@@ -38,12 +38,12 @@ class ProfileRange {
 class HostBatch {
  public:
   explicit HostBatch(int capacity)
-      : pixels_(static_cast<std::size_t>(capacity) * kPixels),
+      : pixels_(static_cast<std::size_t>(capacity) * pixel_count),
         labels_(capacity) {}
 
   void Prepare(const Dataset& dataset, const std::size_t* indices, int count) {
     for (int i = 0; i < count; ++i) {
-      dataset.Decode(indices[i], pixels_.data() + i * kPixels);
+      dataset.Decode(indices[i], pixels_.data() + i * pixel_count);
       labels_[i] = dataset.Label(indices[i]);
     }
   }
@@ -53,7 +53,7 @@ class HostBatch {
   int Capacity() const { return static_cast<int>(labels_.size()); }
 
  private:
-  static constexpr int kPixels = Dataset::kPixels;
+  static constexpr int pixel_count = Dataset::pixel_count;
   std::vector<float> pixels_;
   std::vector<int> labels_;
 };
@@ -143,11 +143,10 @@ std::size_t StepBudget(const Options& options, std::size_t train_size) {
 
 float LearningRate(const Options& options, std::size_t step,
                    std::size_t budget) {
-  constexpr double kPi = 3.14159265358979323846;
+  constexpr double pi = 3.14159265358979323846;
   const double progress =
       budget == 1 ? 0.0 : static_cast<double>(step) / (budget - 1);
-  return options.learning_rate *
-         (0.1 + 0.45 * (1.0 + std::cos(kPi * progress)));
+  return options.learning_rate * (0.1 + 0.45 * (1.0 + std::cos(pi * progress)));
 }
 
 Metrics TrainEpoch(Batches& batches, const std::vector<std::size_t>& train,

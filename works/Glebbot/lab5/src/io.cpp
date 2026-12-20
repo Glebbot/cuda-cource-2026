@@ -17,13 +17,13 @@
 
 namespace {
 
-constexpr std::array<unsigned char, 8> kMagic{'G', 'L', 'B', '5',
-                                              'F', 'P', '3', '2'};
-constexpr uint32_t kVersion = 1;
-constexpr std::size_t kMaxCheckpoint = 128 * 1024 * 1024;
-constexpr std::size_t kHeaderSize = kMagic.size() + 8;
-constexpr std::size_t kMaxCheckpointParameters =
-    (kMaxCheckpoint - kHeaderSize) / sizeof(float);
+constexpr std::array<unsigned char, 8> checkpoint_magic{'G', 'L', 'B', '5',
+                                                        'F', 'P', '3', '2'};
+constexpr uint32_t checkpoint_version = 1;
+constexpr std::size_t checkpoint_size_limit = 128 * 1024 * 1024;
+constexpr std::size_t checkpoint_header_size = checkpoint_magic.size() + 8;
+constexpr std::size_t checkpoint_parameter_limit =
+    (checkpoint_size_limit - checkpoint_header_size) / sizeof(float);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 
 std::ifstream OpenInput(const fs::path& path) {
@@ -139,7 +139,7 @@ uint32_t ReadUint(std::istream& input) {
 Dataset::Dataset(const fs::path& path) {
   auto input = OpenInput(path);
   const auto size = static_cast<std::streamoff>(input.tellg());
-  if (size <= 0 || size % kRecord != 0) {
+  if (size <= 0 || size % record_size != 0) {
     throw InputError("empty or truncated CIFAR-100 BIN: " + path.string());
   }
   data_.resize(static_cast<std::size_t>(size));
@@ -148,23 +148,23 @@ Dataset::Dataset(const fs::path& path) {
   if (!input || input.peek() != std::char_traits<char>::eof()) {
     throw InputError("cannot read complete CIFAR-100 BIN: " + path.string());
   }
-  for (std::size_t offset = 0; offset < data_.size(); offset += kRecord) {
+  for (std::size_t offset = 0; offset < data_.size(); offset += record_size) {
     if (data_[offset] >= 20 || data_[offset + 1] >= 100) {
       throw InputError("invalid label at record " +
-                       std::to_string(offset / kRecord));
+                       std::to_string(offset / record_size));
     }
   }
 }
 
-std::size_t Dataset::Size() const { return data_.size() / kRecord; }
+std::size_t Dataset::Size() const { return data_.size() / record_size; }
 
 int Dataset::Label(std::size_t index) const {
-  return data_[index * kRecord + 1];
+  return data_[index * record_size + 1];
 }
 
 void Dataset::Decode(std::size_t index, float* pixels) const {
-  const auto* raw = data_.data() + index * kRecord + 2;
-  for (int i = 0; i < kPixels; ++i) {
+  const auto* raw = data_.data() + index * record_size + 2;
+  for (int i = 0; i < pixel_count; ++i) {
     pixels[i] = (2.0f / 255.0f) * raw[i] - 1.0f;
   }
 }
@@ -190,18 +190,18 @@ void CheckOutputPaths(const std::vector<fs::path>& outputs,
 
 std::vector<float> ReadCheckpoint(const fs::path& path,
                                   std::size_t expected_count) {
-  if (expected_count == 0 || expected_count > kMaxCheckpointParameters) {
+  if (expected_count == 0 || expected_count > checkpoint_parameter_limit) {
     throw InputError("invalid expected checkpoint parameter count");
   }
   auto input = OpenInput(path);
-  const auto bytes = kHeaderSize + expected_count * sizeof(float);
+  const auto bytes = checkpoint_header_size + expected_count * sizeof(float);
   if (input.tellg() != static_cast<std::streamoff>(bytes)) {
     throw InputError("invalid checkpoint size: " + path.string());
   }
   input.seekg(0);
-  std::array<unsigned char, kMagic.size()> magic{};
+  std::array<unsigned char, checkpoint_magic.size()> magic{};
   input.read(reinterpret_cast<char*>(magic.data()), magic.size());
-  if (magic != kMagic || ReadUint(input) != kVersion ||
+  if (magic != checkpoint_magic || ReadUint(input) != checkpoint_version ||
       ReadUint(input) != expected_count) {
     throw InputError("invalid checkpoint header: " + path.string());
   }
@@ -217,12 +217,12 @@ std::vector<float> ReadCheckpoint(const fs::path& path,
 }
 
 void WriteCheckpoint(const fs::path& path, const std::vector<float>& weights) {
-  if (weights.empty() || weights.size() > kMaxCheckpointParameters) {
+  if (weights.empty() || weights.size() > checkpoint_parameter_limit) {
     throw std::runtime_error("invalid number of checkpoint parameters");
   }
   TemporaryOutput file(path);
-  WriteBytes(file.Get(), kMagic.data(), kMagic.size());
-  WriteUint(file.Get(), kVersion);
+  WriteBytes(file.Get(), checkpoint_magic.data(), checkpoint_magic.size());
+  WriteUint(file.Get(), checkpoint_version);
   WriteUint(file.Get(), static_cast<uint32_t>(weights.size()));
   for (float weight : weights) {
     if (!std::isfinite(weight)) {

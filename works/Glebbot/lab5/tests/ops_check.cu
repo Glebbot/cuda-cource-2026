@@ -20,8 +20,8 @@
 
 namespace {
 
-constexpr int kClasses = 100;
-constexpr double kEpsilon = 1e-5;
+constexpr int class_count = 100;
+constexpr double norm_epsilon = 1e-5;
 
 void CheckCuda(cudaError_t status) {
   if (status != cudaSuccess) {
@@ -161,7 +161,7 @@ NormForward<double> ReferenceNormForward(const NormCase& data) {
                                               return sum + delta * delta;
                                             }) /
                             data.cols;
-    const double inv_std = 1.0 / std::sqrt(variance + kEpsilon);
+    const double inv_std = 1.0 / std::sqrt(variance + norm_epsilon);
     result.inverse_std[row] = inv_std;
     for (int col = 0; col < data.cols; ++col) {
       const std::size_t i = offset + col;
@@ -264,13 +264,13 @@ struct LossCase {
 
 LossCase MakeLossCase() {
   LossCase data{{99, 0, 31, 32, 63}, {}};
-  data.logits.resize(data.labels.size() * kClasses);
+  data.logits.resize(data.labels.size() * class_count);
   for (std::size_t i = 0; i < data.logits.size(); ++i) {
-    const int row = static_cast<int>(i / kClasses);
+    const int row = static_cast<int>(i / class_count);
     const int sample = static_cast<int>((i * 29) % 103) - 51;
     data.logits[i] = row == 0 ? 10000.0f : row * -1100.0f + 0.19f * sample;
   }
-  data.logits[kClasses + 96] = 10000.0f;
+  data.logits[class_count + 96] = 10000.0f;
   return data;
 }
 
@@ -285,17 +285,17 @@ LossResult<double> ReferenceCrossEntropy(const std::vector<float>& logits,
   LossResult<double> result{std::vector<double>(labels.size()),
                             std::vector<double>(logits.size())};
   for (std::size_t row = 0; row < labels.size(); ++row) {
-    const auto start = logits.begin() + row * kClasses;
-    const double maximum = *std::max_element(start, start + kClasses);
+    const auto start = logits.begin() + row * class_count;
+    const double maximum = *std::max_element(start, start + class_count);
     double sum = 0.0;
-    for (int col = 0; col < kClasses; ++col) {
+    for (int col = 0; col < class_count; ++col) {
       const double weight = std::exp(start[col] - maximum);
-      result.dlogits[row * kClasses + col] = weight;
+      result.dlogits[row * class_count + col] = weight;
       sum += weight;
     }
     result.losses[row] = (maximum - start[labels[row]]) + std::log(sum);
-    for (int col = 0; col < kClasses; ++col) {
-      auto& grad = result.dlogits[row * kClasses + col];
+    for (int col = 0; col < class_count; ++col) {
+      auto& grad = result.dlogits[row * class_count + col];
       const double target = col == labels[row] ? 1.0 : 0.0;
       grad = (grad / sum - target) / labels.size();
     }
@@ -356,8 +356,8 @@ void CheckCompaction(const std::vector<int>& mask) {
   std::vector<int> labels(mask.size());
   std::vector<int> predictions(mask.size());
   for (std::size_t i = 0; i < mask.size(); ++i) {
-    labels[i] = static_cast<int>(i % kClasses);
-    predictions[i] = mask[i] != 0 ? (labels[i] + 1) % kClasses : labels[i];
+    labels[i] = static_cast<int>(i % class_count);
+    predictions[i] = mask[i] != 0 ? (labels[i] + 1) % class_count : labels[i];
   }
   const auto mismatches = ReferenceIndices(
       mask.size(), [&](std::size_t i) { return predictions[i] != labels[i]; });
@@ -366,10 +366,10 @@ void CheckCompaction(const std::vector<int>& mask) {
 }
 
 void CheckScan() {
-  constexpr std::size_t kSizes[] = {0,   1,   255,  256,       511,
-                                    512, 513, 1027, 512 * 512, 512 * 512 + 17};
+  constexpr std::size_t scan_check_sizes[] = {
+      0, 1, 255, 256, 511, 512, 513, 1027, 512 * 512, 512 * 512 + 17};
   std::mt19937 generator(1234);
-  for (const std::size_t size : kSizes) {
+  for (const std::size_t size : scan_check_sizes) {
     std::vector<int> mask(size);
     for (std::size_t i = 0; i < size; ++i) {
       if (generator() % 7 < 2 || i % 512 == 511 || i + 1 == size) {
@@ -397,14 +397,14 @@ void CheckEmptyOps() {
 }
 
 void TimeScan() {
-  constexpr std::size_t kSize = 1u << 20;
-  constexpr int kRepetitions = 10;
+  constexpr std::size_t benchmark_size = 1u << 20;
+  constexpr int benchmark_repetitions = 10;
   std::mt19937 generator(1234);
-  std::vector<int> mask(kSize);
+  std::vector<int> mask(benchmark_size);
   std::generate(mask.begin(), mask.end(), [&] { return generator() % 4 == 0; });
   const std::size_t expected_count = CompactMask(mask).size();  // Warm-up call.
   const auto start = std::chrono::steady_clock::now();
-  for (int i = 0; i < kRepetitions; ++i) {
+  for (int i = 0; i < benchmark_repetitions; ++i) {
     if (CompactMask(mask).size() != expected_count) {
       throw std::runtime_error("Compaction count changed between runs");
     }
@@ -414,7 +414,7 @@ void TimeScan() {
   std::printf(
       "CompactMask (%zu entries, %zu selected): %.3f ms/call "
       "(including allocations and copies)\n",
-      kSize, expected_count, elapsed.count() / kRepetitions);
+      benchmark_size, expected_count, elapsed.count() / benchmark_repetitions);
 }
 
 }  // namespace

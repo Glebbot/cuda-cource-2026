@@ -14,7 +14,7 @@ class InputError : public std::runtime_error {
 
 class Dataset {
  public:
-  static constexpr int kPixels = 3 * 32 * 32;
+  static constexpr int pixel_count = 3 * 32 * 32;
 
   explicit Dataset(const fs::path& path);
   std::size_t Size() const;
@@ -22,7 +22,7 @@ class Dataset {
   void Decode(std::size_t index, float* pixels) const;
 
  private:
-  static constexpr int kRecord = kPixels + 2;
+  static constexpr int record_size = pixel_count + 2;
   std::vector<unsigned char> data_;
 };
 

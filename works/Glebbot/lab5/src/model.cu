@@ -22,15 +22,15 @@
 
 namespace {
 
-constexpr int kKernelSize = 3;
-constexpr int kClassCount = 100;
-constexpr int kFlatFeatures = 64 * 4 * 4;
-constexpr int kNormFeatures = 128;
-constexpr int kThreads = 128;
-constexpr float kMomentum = 0.9f;
-constexpr float kOne = 1.0f;
-constexpr float kZero = 0.0f;
-constexpr std::size_t kWorkspaceLimit = 16 * 1024 * 1024;
+constexpr int conv_kernel_size = 3;
+constexpr int class_count = 100;
+constexpr int flat_features = 64 * 4 * 4;
+constexpr int norm_features = 128;
+constexpr int block_threads = 128;
+constexpr float sgd_momentum = 0.9f;
+constexpr float scale_one = 1.0f;
+constexpr float scale_zero = 0.0f;
+constexpr std::size_t workspace_limit = 16 * 1024 * 1024;
 
 struct ConvSpec {
   int in;
@@ -41,7 +41,9 @@ struct ConvSpec {
   constexpr int InputSize() const { return in * side * side; }
   constexpr int OutputSize() const { return out * side * side; }
   constexpr int PoolSize() const { return OutputSize() / 4; }
-  constexpr int FanIn() const { return in * kKernelSize * kKernelSize; }
+  constexpr int FanIn() const {
+    return in * conv_kernel_size * conv_kernel_size;
+  }
 };
 
 struct LinearSpec {
@@ -49,16 +51,16 @@ struct LinearSpec {
   int out;
 };
 
-constexpr ConvSpec kConv[] = {{3, 16, 32, true},
-                              {16, 32, 16, true},
-                              {32, 48, 8, false},
-                              {48, 48, 8, false},
-                              {48, 64, 8, true}};
-constexpr LinearSpec kLinear[] = {
-    {kFlatFeatures, kNormFeatures}, {kNormFeatures, 64}, {64, kClassCount}};
-constexpr int kConvCount = sizeof(kConv) / sizeof(kConv[0]);
-constexpr int kLinearCount = sizeof(kLinear) / sizeof(kLinear[0]);
-constexpr int kLargestSample = kConv[0].OutputSize();
+constexpr ConvSpec conv_specs[] = {{3, 16, 32, true},
+                                   {16, 32, 16, true},
+                                   {32, 48, 8, false},
+                                   {48, 48, 8, false},
+                                   {48, 64, 8, true}};
+constexpr LinearSpec linear_specs[] = {
+    {flat_features, norm_features}, {norm_features, 64}, {64, class_count}};
+constexpr int conv_count = sizeof(conv_specs) / sizeof(conv_specs[0]);
+constexpr int linear_count = sizeof(linear_specs) / sizeof(linear_specs[0]);
+constexpr int largest_sample_size = conv_specs[0].OutputSize();
 
 struct ParamPair {
   std::size_t weight;
@@ -66,8 +68,8 @@ struct ParamPair {
 };
 
 struct ParamLayout {
-  std::array<ParamPair, kConvCount> conv{};
-  std::array<ParamPair, kLinearCount> linear{};
+  std::array<ParamPair, conv_count> conv{};
+  std::array<ParamPair, linear_count> linear{};
   ParamPair norm{};
   std::size_t count = 0;
 
@@ -80,21 +82,21 @@ struct ParamLayout {
 
 constexpr ParamLayout MakeLayout() {
   ParamLayout layout;
-  for (int i = 0; i < kConvCount; ++i) {
-    layout.conv[i] =
-        layout.Append(kConv[i].FanIn() * kConv[i].out, kConv[i].out);
+  for (int i = 0; i < conv_count; ++i) {
+    layout.conv[i] = layout.Append(conv_specs[i].FanIn() * conv_specs[i].out,
+                                   conv_specs[i].out);
   }
-  for (int i = 0; i < kLinearCount; ++i) {
-    layout.linear[i] =
-        layout.Append(kLinear[i].in * kLinear[i].out, kLinear[i].out);
+  for (int i = 0; i < linear_count; ++i) {
+    layout.linear[i] = layout.Append(linear_specs[i].in * linear_specs[i].out,
+                                     linear_specs[i].out);
     if (i == 0) {
-      layout.norm = layout.Append(kNormFeatures, kNormFeatures);
+      layout.norm = layout.Append(norm_features, norm_features);
     }
   }
   return layout;
 }
 
-constexpr ParamLayout kParams = MakeLayout();
+constexpr ParamLayout parameter_layout = MakeLayout();
 
 void CheckCuda(cudaError_t status, const char* operation) {
   if (status != cudaSuccess) {
@@ -212,8 +214,8 @@ void SetTensor(const Tensor& tensor, int count, int channels, int side) {
 
 void ReluForward(cudnnHandle_t dnn, const Activation& relu,
                  const Tensor& tensor, float* value) {
-  CheckDnn(cudnnActivationForward(dnn, relu, &kOne, tensor, value, &kZero,
-                                  tensor, value),
+  CheckDnn(cudnnActivationForward(dnn, relu, &scale_one, tensor, value,
+                                  &scale_zero, tensor, value),
            "cudnnActivationForward");
 }
 
@@ -221,7 +223,8 @@ class GradientBuffers {
  public:
   explicit GradientBuffers(int max_batch) {
     for (auto& buffer : buffers_) {
-      buffer.Allocate(static_cast<std::size_t>(max_batch) * kLargestSample);
+      buffer.Allocate(static_cast<std::size_t>(max_batch) *
+                      largest_sample_size);
     }
   }
 
@@ -239,9 +242,9 @@ void ReluBackward(cudnnHandle_t dnn, const Activation& relu,
                   GradientBuffers& gradient) {
   // ReLU's derivative depends only on the sign, which its output retains
   // wherever nonzero.
-  CheckDnn(cudnnActivationBackward(dnn, relu, &kOne, tensor, value, tensor,
-                                   gradient.Current(), tensor, value, &kZero,
-                                   tensor, gradient.Next()),
+  CheckDnn(cudnnActivationBackward(dnn, relu, &scale_one, tensor, value, tensor,
+                                   gradient.Current(), tensor, value,
+                                   &scale_zero, tensor, gradient.Next()),
            "cudnnActivationBackward");
   gradient.Advance();
 }
@@ -266,7 +269,7 @@ auto SelectPlan(const Perf* choices, int length, Query query_workspace,
     // DEFAULT_MATH.
     std::size_t bytes = 0;
     if (query_workspace(choice.algo, &bytes) == CUDNN_STATUS_SUCCESS &&
-        bytes <= kWorkspaceLimit) {
+        bytes <= workspace_limit) {
       return ConvPlan<decltype(choice.algo)>{choice.algo, bytes};
     }
   }
@@ -275,35 +278,35 @@ auto SelectPlan(const Perf* choices, int length, Query query_workspace,
 }
 
 #ifndef LAB5_CUDNN_BIAS_BACKWARD
-constexpr int kBiasParts = 8;
+constexpr int bias_part_count = 8;
 
 template <int Plane>
 __global__ void ConvBiasPartials(const float* dy, int count, int channels,
                                  float* partials) {
   const int part = blockIdx.x;
   const int channel = blockIdx.y;
-  int pixel = part * kThreads + threadIdx.x;
+  int pixel = part * block_threads + threadIdx.x;
   float sum = 0.0f;
   // Visit contiguous positions of this channel across the batch (NCHW).
-  for (; pixel < count * Plane; pixel += kBiasParts * kThreads) {
+  for (; pixel < count * Plane; pixel += bias_part_count * block_threads) {
     const int image = pixel / Plane;
     sum += dy[(image * channels + channel) * Plane + pixel % Plane];
   }
-  using Reduction = cub::BlockReduce<float, kThreads>;
+  using Reduction = cub::BlockReduce<float, block_threads>;
   __shared__ typename Reduction::TempStorage scratch;
   const float subtotal = Reduction(scratch).Sum(sum);
   if (threadIdx.x == 0) {
-    partials[channel * kBiasParts + part] = subtotal;
+    partials[channel * bias_part_count + part] = subtotal;
   }
 }
 
 __global__ void ConvBiasFinalize(const float* partials, int channels,
                                  float* dbias) {
-  const int channel = blockIdx.x * kThreads + threadIdx.x;
+  const int channel = blockIdx.x * block_threads + threadIdx.x;
   if (channel < channels) {
     float sum = 0.0f;
-    for (int part = 0; part < kBiasParts; ++part) {
-      sum += partials[channel * kBiasParts + part];
+    for (int part = 0; part < bias_part_count; ++part) {
+      sum += partials[channel * bias_part_count + part];
     }
     dbias[channel] = sum;
   }
@@ -311,27 +314,27 @@ __global__ void ConvBiasFinalize(const float* partials, int channels,
 
 void LaunchConvBiasReduction(const float* dy, int count, const ConvSpec& spec,
                              float* partials, float* dbias) {
-  const dim3 grid(kBiasParts, spec.out);
+  const dim3 grid(bias_part_count, spec.out);
   switch (spec.side) {
     case 32:
       ConvBiasPartials<32 * 32>
-          <<<grid, kThreads>>>(dy, count, spec.out, partials);
+          <<<grid, block_threads>>>(dy, count, spec.out, partials);
       break;
     case 16:
       ConvBiasPartials<16 * 16>
-          <<<grid, kThreads>>>(dy, count, spec.out, partials);
+          <<<grid, block_threads>>>(dy, count, spec.out, partials);
       break;
     case 8:
       ConvBiasPartials<8 * 8>
-          <<<grid, kThreads>>>(dy, count, spec.out, partials);
+          <<<grid, block_threads>>>(dy, count, spec.out, partials);
       break;
     default:
       throw std::logic_error(
           "unsupported convolution shape for bias reduction");
   }
   CheckCuda(cudaGetLastError(), "ConvBiasPartials launch");
-  const int blocks = (spec.out + kThreads - 1) / kThreads;
-  ConvBiasFinalize<<<blocks, kThreads>>>(partials, spec.out, dbias);
+  const int blocks = (spec.out + block_threads - 1) / block_threads;
+  ConvBiasFinalize<<<blocks, block_threads>>>(partials, spec.out, dbias);
   CheckCuda(cudaGetLastError(), "ConvBiasFinalize launch");
 }
 #endif
@@ -394,20 +397,20 @@ class ConvLayer {
 
   void Forward(cudnnHandle_t dnn, const Activation& relu, const float* input,
                const float* weights, ParamPair params, void* workspace) {
-    CheckDnn(cudnnConvolutionForward(dnn, &kOne, input_desc_, input,
+    CheckDnn(cudnnConvolutionForward(dnn, &scale_one, input_desc_, input,
                                      filter_desc_, weights + params.weight,
                                      conv_desc_, forward_.algo, workspace,
-                                     forward_.workspace_bytes, &kZero,
+                                     forward_.workspace_bytes, &scale_zero,
                                      output_desc_, output_.Data()),
              "cudnnConvolutionForward");
-    CheckDnn(cudnnAddTensor(dnn, &kOne, bias_desc_, weights + params.bias,
-                            &kOne, output_desc_, output_.Data()),
+    CheckDnn(cudnnAddTensor(dnn, &scale_one, bias_desc_, weights + params.bias,
+                            &scale_one, output_desc_, output_.Data()),
              "cudnnAddTensor");
     ReluForward(dnn, relu, output_desc_, output_.Data());
     if (pool_output_.Data() != nullptr) {
-      CheckDnn(cudnnPoolingForward(dnn, pool_desc_, &kOne, output_desc_,
-                                   output_.Data(), &kZero, pool_output_desc_,
-                                   pool_output_.Data()),
+      CheckDnn(cudnnPoolingForward(dnn, pool_desc_, &scale_one, output_desc_,
+                                   output_.Data(), &scale_zero,
+                                   pool_output_desc_, pool_output_.Data()),
                "cudnnPoolingForward");
     }
   }
@@ -416,10 +419,10 @@ class ConvLayer {
                 GradientBuffers& gradient) {
     if (pool_output_.Data() != nullptr) {
       CheckDnn(
-          cudnnPoolingBackward(dnn, pool_desc_, &kOne, pool_output_desc_,
+          cudnnPoolingBackward(dnn, pool_desc_, &scale_one, pool_output_desc_,
                                pool_output_.Data(), pool_output_desc_,
                                gradient.Current(), output_desc_, output_.Data(),
-                               &kZero, output_desc_, gradient.Next()),
+                               &scale_zero, output_desc_, gradient.Next()),
           "cudnnPoolingBackward");
       gradient.Advance();
     }
@@ -431,8 +434,8 @@ class ConvLayer {
                     [[maybe_unused]] int count,
                     [[maybe_unused]] void* workspace) const {
 #ifdef LAB5_CUDNN_BIAS_BACKWARD
-    CheckDnn(cudnnConvolutionBackwardBias(dnn, &kOne, output_desc_, dy, &kZero,
-                                          bias_desc_, dbias),
+    CheckDnn(cudnnConvolutionBackwardBias(dnn, &scale_one, output_desc_, dy,
+                                          &scale_zero, bias_desc_, dbias),
              "cudnnConvolutionBackwardBias");
 #else
     // The following backward operations reuse this workspace on the same
@@ -445,18 +448,19 @@ class ConvLayer {
   void FilterGradient(cudnnHandle_t dnn, const float* input, const float* dy,
                       float* dw, void* workspace) const {
     CheckDnn(cudnnConvolutionBackwardFilter(
-                 dnn, &kOne, input_desc_, input, output_desc_, dy, conv_desc_,
-                 filter_.algo, workspace, filter_.workspace_bytes, &kZero,
-                 filter_desc_, dw),
+                 dnn, &scale_one, input_desc_, input, output_desc_, dy,
+                 conv_desc_, filter_.algo, workspace, filter_.workspace_bytes,
+                 &scale_zero, filter_desc_, dw),
              "cudnnConvolutionBackwardFilter");
   }
 
   void InputGradient(cudnnHandle_t dnn, const float* weight,
                      GradientBuffers& gradient, void* workspace) const {
-    CheckDnn(cudnnConvolutionBackwardData(
-                 dnn, &kOne, filter_desc_, weight, output_desc_,
-                 gradient.Current(), conv_desc_, data_.algo, workspace,
-                 data_.workspace_bytes, &kZero, input_desc_, gradient.Next()),
+    CheckDnn(cudnnConvolutionBackwardData(dnn, &scale_one, filter_desc_, weight,
+                                          output_desc_, gradient.Current(),
+                                          conv_desc_, data_.algo, workspace,
+                                          data_.workspace_bytes, &scale_zero,
+                                          input_desc_, gradient.Next()),
              "cudnnConvolutionBackwardData");
     gradient.Advance();
   }
@@ -470,7 +474,7 @@ class ConvLayer {
   void SetConvolution(const ConvSpec& spec) {
     CheckDnn(cudnnSetFilter4dDescriptor(filter_desc_, CUDNN_DATA_FLOAT,
                                         CUDNN_TENSOR_NCHW, spec.out, spec.in,
-                                        kKernelSize, kKernelSize),
+                                        conv_kernel_size, conv_kernel_size),
              "cudnnSetFilter4dDescriptor");
     CheckDnn(cudnnSetConvolution2dDescriptor(conv_desc_, 1, 1, 1, 1, 1, 1,
                                              CUDNN_CROSS_CORRELATION,
@@ -535,7 +539,7 @@ __global__ void MomentumStep(float* weights, const float* gradients,
                              float* velocity, int size, float learning_rate) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < size) {
-    const float updated = kMomentum * velocity[index] + gradients[index];
+    const float updated = sgd_momentum * velocity[index] + gradients[index];
     velocity[index] = updated;
     weights[index] -= learning_rate * updated;
   }
@@ -544,9 +548,9 @@ __global__ void MomentumStep(float* weights, const float* gradients,
 __global__ void Argmax(const float* logits, int* predictions, int count) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row < count) {
-    const float* values = logits + row * kClassCount;
+    const float* values = logits + row * class_count;
     int best = 0;
-    for (int col = 1; col < kClassCount; ++col) {
+    for (int col = 1; col < class_count; ++col) {
       if (values[col] > values[best]) {
         best = col;
       }
@@ -555,7 +559,9 @@ __global__ void Argmax(const float* logits, int* predictions, int count) {
   }
 }
 
-int Blocks(int size) { return size / kThreads + (size % kThreads != 0); }
+int Blocks(int size) {
+  return size / block_threads + (size % block_threads != 0);
+}
 
 void LinearForward(cublasHandle_t blas, LinearSpec spec, int count,
                    const float* input, const float* weights, ParamPair params,
@@ -563,12 +569,12 @@ void LinearForward(cublasHandle_t blas, LinearSpec spec, int count,
   // Row-major X[N,I] and W[O,I] appear to cuBLAS as column-major I-by-N and
   // I-by-O.
   CheckBlas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, spec.out, count,
-                        spec.in, &kOne, weights + params.weight, spec.in, input,
-                        spec.in, &kZero, output, spec.out),
+                        spec.in, &scale_one, weights + params.weight, spec.in,
+                        input, spec.in, &scale_zero, output, spec.out),
             "cublasSgemm linear forward");
   const int size = count * spec.out;
-  AddLinearBias<<<Blocks(size), kThreads>>>(output, weights + params.bias, size,
-                                            spec.out);
+  AddLinearBias<<<Blocks(size), block_threads>>>(output, weights + params.bias,
+                                                 size, spec.out);
   CheckCuda(cudaGetLastError(), "AddLinearBias launch");
 }
 
@@ -577,15 +583,15 @@ void LinearBackward(cublasHandle_t blas, LinearSpec spec, int count,
                     float* gradients, GradientBuffers& gradient) {
   const float* dy = gradient.Current();
   CheckBlas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_T, spec.in, spec.out,
-                        count, &kOne, input, spec.in, dy, spec.out, &kZero,
-                        gradients + params.weight, spec.in),
+                        count, &scale_one, input, spec.in, dy, spec.out,
+                        &scale_zero, gradients + params.weight, spec.in),
             "cublasSgemm linear backward weight");
-  LinearBiasGradient<<<Blocks(spec.out), kThreads>>>(
+  LinearBiasGradient<<<Blocks(spec.out), block_threads>>>(
       dy, gradients + params.bias, count, spec.out);
   CheckCuda(cudaGetLastError(), "LinearBiasGradient launch");
   CheckBlas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, spec.in, count,
-                        spec.out, &kOne, weights + params.weight, spec.in, dy,
-                        spec.out, &kZero, gradient.Next(), spec.in),
+                        spec.out, &scale_one, weights + params.weight, spec.in,
+                        dy, spec.out, &scale_zero, gradient.Next(), spec.in),
             "cublasSgemm linear backward input");
   gradient.Advance();
 }
@@ -599,17 +605,18 @@ void InitializeWeightBlock(float* weight, int fan_in, int fan_out,
 }
 
 std::vector<float> InitialWeights(unsigned seed) {
-  std::vector<float> weights(kParams.count, 0.0f);
+  std::vector<float> weights(parameter_layout.count, 0.0f);
   std::mt19937 random(seed);
-  for (int i = 0; i < kConvCount; ++i) {
-    InitializeWeightBlock(weights.data() + kParams.conv[i].weight,
-                          kConv[i].FanIn(), kConv[i].out, random);
+  for (int i = 0; i < conv_count; ++i) {
+    InitializeWeightBlock(weights.data() + parameter_layout.conv[i].weight,
+                          conv_specs[i].FanIn(), conv_specs[i].out, random);
   }
-  for (int i = 0; i < kLinearCount; ++i) {
-    InitializeWeightBlock(weights.data() + kParams.linear[i].weight,
-                          kLinear[i].in, kLinear[i].out, random);
+  for (int i = 0; i < linear_count; ++i) {
+    InitializeWeightBlock(weights.data() + parameter_layout.linear[i].weight,
+                          linear_specs[i].in, linear_specs[i].out, random);
   }
-  std::fill_n(weights.data() + kParams.norm.weight, kNormFeatures, 1.0f);
+  std::fill_n(weights.data() + parameter_layout.norm.weight, norm_features,
+              1.0f);
   return weights;
 }
 
@@ -626,7 +633,7 @@ void Download(T* host, const T* device, std::size_t count) {
 }
 
 int ValidateCapacity(int max_batch) {
-  if (max_batch <= 0 || max_batch > INT_MAX / kLargestSample) {
+  if (max_batch <= 0 || max_batch > INT_MAX / largest_sample_size) {
     throw std::invalid_argument("invalid maximum batch size");
   }
   return max_batch;
@@ -666,23 +673,23 @@ class Model::Impl {
   DnnHandle dnn_;
   BlasHandle blas_;
   Activation relu_;
-  std::array<ConvLayer, kConvCount> conv_;
+  std::array<ConvLayer, conv_count> conv_;
   Tensor first_relu_desc_;
   Tensor second_relu_desc_;
   DeviceBuffer<float> input_;
   DeviceBuffer<int> labels_;
   DeviceBuffer<float> losses_;
   DeviceBuffer<int> predictions_;
-  DeviceBuffer<float> weights_{kParams.count};
-  DeviceBuffer<float> parameter_gradients_{kParams.count};
-  DeviceBuffer<float> velocity_{kParams.count};
+  DeviceBuffer<float> weights_{parameter_layout.count};
+  DeviceBuffer<float> parameter_gradients_{parameter_layout.count};
+  DeviceBuffer<float> velocity_{parameter_layout.count};
   DeviceBuffer<float> linear1_;
   DeviceBuffer<float> norm_output_;
   DeviceBuffer<float> normalized_;
   DeviceBuffer<float> inverse_std_;
   DeviceBuffer<float> linear2_;
   DeviceBuffer<float> logits_;
-  DeviceBuffer<unsigned char> workspace_{kWorkspaceLimit};
+  DeviceBuffer<unsigned char> workspace_{workspace_limit};
   GradientBuffers gradient_;
   std::vector<float> host_losses_;
   std::vector<int> host_predictions_;
@@ -690,16 +697,16 @@ class Model::Impl {
 
 Model::Impl::Impl(int max_batch, unsigned seed)
     : max_batch_(ValidateCapacity(max_batch)),
-      input_(static_cast<std::size_t>(max_batch_) * kConv[0].InputSize()),
+      input_(static_cast<std::size_t>(max_batch_) * conv_specs[0].InputSize()),
       labels_(max_batch_),
       losses_(max_batch_),
       predictions_(max_batch_),
-      linear1_(static_cast<std::size_t>(max_batch_) * kNormFeatures),
-      norm_output_(static_cast<std::size_t>(max_batch_) * kNormFeatures),
-      normalized_(static_cast<std::size_t>(max_batch_) * kNormFeatures),
+      linear1_(static_cast<std::size_t>(max_batch_) * norm_features),
+      norm_output_(static_cast<std::size_t>(max_batch_) * norm_features),
+      normalized_(static_cast<std::size_t>(max_batch_) * norm_features),
       inverse_std_(max_batch_),
-      linear2_(static_cast<std::size_t>(max_batch_) * kLinear[1].out),
-      logits_(static_cast<std::size_t>(max_batch_) * kClassCount),
+      linear2_(static_cast<std::size_t>(max_batch_) * linear_specs[1].out),
+      logits_(static_cast<std::size_t>(max_batch_) * class_count),
       gradient_(max_batch_),
       host_losses_(max_batch_),
       host_predictions_(max_batch_) {
@@ -710,8 +717,8 @@ Model::Impl::Impl(int max_batch, unsigned seed)
   CheckDnn(cudnnSetActivationDescriptor(relu_, CUDNN_ACTIVATION_RELU,
                                         CUDNN_PROPAGATE_NAN, 0.0),
            "cudnnSetActivationDescriptor");
-  for (int i = 0; i < kConvCount; ++i) {
-    conv_[i].Initialize(kConv[i], max_batch_);
+  for (int i = 0; i < conv_count; ++i) {
+    conv_[i].Initialize(conv_specs[i], max_batch_);
   }
   LoadWeights(InitialWeights(seed));
 }
@@ -720,15 +727,15 @@ void Model::Impl::ConfigureBatch(int count, bool training) {
   if (count != configured_batch_) {
     configured_batch_ = 0;
     backward_ready_ = false;
-    for (int i = 0; i < kConvCount; ++i) {
-      conv_[i].ConfigureBatch(dnn_, kConv[i], count);
+    for (int i = 0; i < conv_count; ++i) {
+      conv_[i].ConfigureBatch(dnn_, conv_specs[i], count);
     }
-    SetTensor(first_relu_desc_, count, kNormFeatures, 1);
-    SetTensor(second_relu_desc_, count, kLinear[1].out, 1);
+    SetTensor(first_relu_desc_, count, norm_features, 1);
+    SetTensor(second_relu_desc_, count, linear_specs[1].out, 1);
     configured_batch_ = count;
   }
   if (training && !backward_ready_) {
-    for (int i = 0; i < kConvCount; ++i) {
+    for (int i = 0; i < conv_count; ++i) {
       conv_[i].ConfigureBackward(dnn_, i != 0);
     }
     backward_ready_ = true;
@@ -743,13 +750,13 @@ void Model::Impl::StageBatch(const float* input, const int* labels, int count,
     throw std::invalid_argument("invalid input or batch size");
   }
   if (std::any_of(labels, labels + count, [](int label) {
-        return label < 0 || label >= kClassCount;
+        return label < 0 || label >= class_count;
       })) {
     throw std::invalid_argument("invalid CIFAR-100 fine label");
   }
   ConfigureBatch(count, training);
   Upload(input_.Data(), input,
-         static_cast<std::size_t>(count) * kConv[0].InputSize());
+         static_cast<std::size_t>(count) * conv_specs[0].InputSize());
   Upload(labels_.Data(), labels, count);
 }
 
@@ -760,23 +767,23 @@ const float* Model::Impl::ConvInput(int layer) const {
 void Model::Impl::Forward(int count) {
   const ProfileRange range("lab5 forward");
   const float* weights = weights_.Data();
-  for (int i = 0; i < kConvCount; ++i) {
-    conv_[i].Forward(dnn_, relu_, ConvInput(i), weights, kParams.conv[i],
-                     workspace_.Data());
+  for (int i = 0; i < conv_count; ++i) {
+    conv_[i].Forward(dnn_, relu_, ConvInput(i), weights,
+                     parameter_layout.conv[i], workspace_.Data());
   }
-  LinearForward(blas_, kLinear[0], count, conv_.back().Output(), weights,
-                kParams.linear[0], linear1_.Data());
-  LayerNormForward(linear1_.Data(), weights + kParams.norm.weight,
-                   weights + kParams.norm.bias, norm_output_.Data(),
+  LinearForward(blas_, linear_specs[0], count, conv_.back().Output(), weights,
+                parameter_layout.linear[0], linear1_.Data());
+  LayerNormForward(linear1_.Data(), weights + parameter_layout.norm.weight,
+                   weights + parameter_layout.norm.bias, norm_output_.Data(),
                    normalized_.Data(), inverse_std_.Data(), count,
-                   kNormFeatures);
+                   norm_features);
   CheckCuda(cudaGetLastError(), "LayerNormForward launch");
   ReluForward(dnn_, relu_, first_relu_desc_, norm_output_.Data());
-  LinearForward(blas_, kLinear[1], count, norm_output_.Data(), weights,
-                kParams.linear[1], linear2_.Data());
+  LinearForward(blas_, linear_specs[1], count, norm_output_.Data(), weights,
+                parameter_layout.linear[1], linear2_.Data());
   ReluForward(dnn_, relu_, second_relu_desc_, linear2_.Data());
-  LinearForward(blas_, kLinear[2], count, linear2_.Data(), weights,
-                kParams.linear[2], logits_.Data());
+  LinearForward(blas_, linear_specs[2], count, linear2_.Data(), weights,
+                parameter_layout.linear[2], logits_.Data());
 }
 
 void Model::Impl::ComputeLoss(int count, bool training) {
@@ -789,32 +796,32 @@ void Model::Impl::ComputeLoss(int count, bool training) {
 void Model::Impl::BackwardHead(int count) {
   const float* weights = weights_.Data();
   float* grads = parameter_gradients_.Data();
-  LinearBackward(blas_, kLinear[2], count, linear2_.Data(), weights,
-                 kParams.linear[2], grads, gradient_);
+  LinearBackward(blas_, linear_specs[2], count, linear2_.Data(), weights,
+                 parameter_layout.linear[2], grads, gradient_);
   ReluBackward(dnn_, relu_, second_relu_desc_, linear2_.Data(), gradient_);
-  LinearBackward(blas_, kLinear[1], count, norm_output_.Data(), weights,
-                 kParams.linear[1], grads, gradient_);
+  LinearBackward(blas_, linear_specs[1], count, norm_output_.Data(), weights,
+                 parameter_layout.linear[1], grads, gradient_);
   ReluBackward(dnn_, relu_, first_relu_desc_, norm_output_.Data(), gradient_);
   LayerNormBackward(gradient_.Current(), normalized_.Data(),
-                    inverse_std_.Data(), weights + kParams.norm.weight,
-                    gradient_.Next(), grads + kParams.norm.weight,
-                    grads + kParams.norm.bias, count, kNormFeatures);
+                    inverse_std_.Data(), weights + parameter_layout.norm.weight,
+                    gradient_.Next(), grads + parameter_layout.norm.weight,
+                    grads + parameter_layout.norm.bias, count, norm_features);
   CheckCuda(cudaGetLastError(), "LayerNormBackward launch");
   gradient_.Advance();
-  LinearBackward(blas_, kLinear[0], count, conv_.back().Output(), weights,
-                 kParams.linear[0], grads, gradient_);
+  LinearBackward(blas_, linear_specs[0], count, conv_.back().Output(), weights,
+                 parameter_layout.linear[0], grads, gradient_);
 }
 
 void Model::Impl::Backward(int count) {
   const ProfileRange range("lab5 backward");
   // CrossEntropy already differentiates the mean loss for this batch.
   BackwardHead(count);
-  for (int i = kConvCount - 1; i >= 0; --i) {
-    const auto params = kParams.conv[i];
+  for (int i = conv_count - 1; i >= 0; --i) {
+    const auto params = parameter_layout.conv[i];
     conv_[i].Backward(dnn_, relu_, gradient_);
     const float* dy = gradient_.Current();
     float* grads = parameter_gradients_.Data();
-    conv_[i].BiasGradient(dnn_, dy, grads + params.bias, kConv[i], count,
+    conv_[i].BiasGradient(dnn_, dy, grads + params.bias, conv_specs[i], count,
                           workspace_.Data());
     conv_[i].FilterGradient(dnn_, ConvInput(i), dy, grads + params.weight,
                             workspace_.Data());
@@ -827,10 +834,10 @@ void Model::Impl::Backward(int count) {
 
 void Model::Impl::Update(float learning_rate) {
   const ProfileRange range("lab5 momentum SGD");
-  static_assert(kParams.count <= INT_MAX,
+  static_assert(parameter_layout.count <= INT_MAX,
                 "momentum update uses int parameter indices");
-  constexpr int size = static_cast<int>(kParams.count);
-  MomentumStep<<<Blocks(size), kThreads>>>(
+  constexpr int size = static_cast<int>(parameter_layout.count);
+  MomentumStep<<<Blocks(size), block_threads>>>(
       weights_.Data(), parameter_gradients_.Data(), velocity_.Data(), size,
       learning_rate);
   CheckCuda(cudaGetLastError(), "MomentumStep launch");
@@ -863,8 +870,8 @@ BatchResult Model::Impl::Run(const float* input, const int* labels, int count,
   const bool training = learning_rate != 0.0f;
   StageBatch(input, labels, count, training);
   Forward(count);
-  Argmax<<<Blocks(count), kThreads>>>(logits_.Data(), predictions_.Data(),
-                                      count);
+  Argmax<<<Blocks(count), block_threads>>>(logits_.Data(), predictions_.Data(),
+                                           count);
   CheckCuda(cudaGetLastError(), "Argmax launch");
   ComputeLoss(count, training);
   if (training) {
@@ -875,7 +882,7 @@ BatchResult Model::Impl::Run(const float* input, const int* labels, int count,
 }
 
 std::vector<float> Model::Impl::ReadParameters(const float* device) const {
-  std::vector<float> result(kParams.count);
+  std::vector<float> result(parameter_layout.count);
   Download(result.data(), device, result.size());
   return result;
 }
@@ -900,26 +907,27 @@ std::vector<float> Model::Impl::Activations(const float* input,
     result.resize(offset + size);
     Download(result.data() + offset, device, size);
   };
-  for (int i = 0; i < kConvCount; ++i) {
-    const auto& spec = kConv[i];
+  for (int i = 0; i < conv_count; ++i) {
+    const auto& spec = conv_specs[i];
     append(conv_[i].Output(), spec.pool ? spec.PoolSize() : spec.OutputSize());
   }
-  append(linear1_.Data(), kNormFeatures);
-  append(norm_output_.Data(), kNormFeatures);
-  append(linear2_.Data(), kLinear[1].out);
-  append(logits_.Data(), kClassCount);
+  append(linear1_.Data(), norm_features);
+  append(norm_output_.Data(), norm_features);
+  append(linear2_.Data(), linear_specs[1].out);
+  append(logits_.Data(), class_count);
   return result;
 }
 
 void Model::Impl::LoadWeights(const std::vector<float>& weights) {
   const auto finite = [](float weight) { return std::isfinite(weight); };
-  if (weights.size() != kParams.count ||
+  if (weights.size() != parameter_layout.count ||
       !std::all_of(weights.begin(), weights.end(), finite)) {
     throw std::invalid_argument("invalid model weights");
   }
   Upload(weights_.Data(), weights.data(), weights.size());
-  CheckCuda(cudaMemset(velocity_.Data(), 0, kParams.count * sizeof(float)),
-            "reset SGD momentum");
+  CheckCuda(
+      cudaMemset(velocity_.Data(), 0, parameter_layout.count * sizeof(float)),
+      "reset SGD momentum");
 }
 
 Model::Model(int max_batch, unsigned seed)
@@ -938,7 +946,7 @@ void Model::LoadWeights(const std::vector<float>& weights) {
   impl_->LoadWeights(weights);
 }
 
-std::size_t Model::WeightCount() { return kParams.count; }
+std::size_t Model::WeightCount() { return parameter_layout.count; }
 
 std::vector<float> Model::Gradients(const float* input, const int* labels,
                                     int count) {

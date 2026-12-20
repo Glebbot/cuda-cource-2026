@@ -12,11 +12,11 @@
 
 namespace {
 
-constexpr int kBatch = 2;
-constexpr int kPixels = 3 * 32 * 32;
-constexpr int kClasses = 100;
-constexpr int kHidden = 64;
-constexpr float kDelta = 1e-3f;
+constexpr int check_batch_size = 2;
+constexpr int pixel_count = 3 * 32 * 32;
+constexpr int class_count = 100;
+constexpr int last_hidden_features = 64;
+constexpr float gradient_delta = 1e-3f;
 
 std::size_t LargestGradient(const std::vector<float>& gradients,
                             std::size_t begin, std::size_t end) {
@@ -32,17 +32,18 @@ void CheckParameter(Model& model, const std::vector<float>& inputs,
                     const int* labels, std::vector<float>& weights,
                     std::size_t index, float expected) {
   const float saved = weights[index];
-  const float upper = saved + kDelta;
-  const float lower = saved - kDelta;
+  const float upper = saved + gradient_delta;
+  const float lower = saved - gradient_delta;
   weights[index] = upper;
   model.LoadWeights(weights);
-  const double plus = model.Run(inputs.data(), labels, kBatch, nullptr, 0).loss;
+  const double plus =
+      model.Run(inputs.data(), labels, check_batch_size, nullptr, 0).loss;
   weights[index] = lower;
   model.LoadWeights(weights);
   const double minus =
-      model.Run(inputs.data(), labels, kBatch, nullptr, 0).loss;
+      model.Run(inputs.data(), labels, check_batch_size, nullptr, 0).loss;
   weights[index] = saved;
-  const double actual = (plus - minus) / (kBatch * (upper - lower));
+  const double actual = (plus - minus) / (check_batch_size * (upper - lower));
   std::cout << "parameter=" << index << " backward=" << expected
             << " finite_diff=" << actual << '\n';
   if (!std::isfinite(expected) || !std::isfinite(actual) ||
@@ -52,18 +53,19 @@ void CheckParameter(Model& model, const std::vector<float>& inputs,
 }
 
 void CheckNetwork() {
-  std::vector<float> inputs(kBatch * kPixels);
+  std::vector<float> inputs(check_batch_size * pixel_count);
   std::mt19937 rng(17);
   std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
   for (auto& pixel : inputs) {
     pixel = distribution(rng);
   }
-  const int labels[kBatch] = {13, 61};
-  Model model(kBatch, 42);
+  const int labels[check_batch_size] = {13, 61};
+  Model model(check_batch_size, 42);
   auto weights = model.Weights();
-  const auto gradients = model.Gradients(inputs.data(), labels, kBatch);
-  const auto last_bias = weights.size() - kClasses;
-  const auto last_weight = last_bias - kClasses * kHidden;
+  const auto gradients =
+      model.Gradients(inputs.data(), labels, check_batch_size);
+  const auto last_bias = weights.size() - class_count;
+  const auto last_weight = last_bias - class_count * last_hidden_features;
   const std::array<std::size_t, 3> parameters = {
       LargestGradient(gradients, 0, 3 * 16 * 3 * 3),
       LargestGradient(gradients, last_weight, last_bias),
